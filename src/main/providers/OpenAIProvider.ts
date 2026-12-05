@@ -17,6 +17,7 @@ export class OpenAIProvider {
   private userAgent?: string;
   private baseURL: string;
   private thinkingLevel: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  private reasoningLevels?: ProviderConfig['reasoningLevels'];
   /** True only after server-side model/endpoint capability validation. */
   private fastMode: boolean;
   private apiMode: 'chat_completions' | 'responses';
@@ -32,6 +33,7 @@ export class OpenAIProvider {
     this.userAgent = config.userAgent;
     this.baseURL = config.baseURL || 'https://api.openai.com';
     this.thinkingLevel = config.thinkingLevel || 'medium';
+    this.reasoningLevels = config.reasoningLevels;
     this.fastMode = config.fastMode === true;
     this.apiMode = config.apiMode === 'responses' ? 'responses' : 'chat_completions';
   }
@@ -614,12 +616,16 @@ export class OpenAIProvider {
   private applyResponsesThinkingLevel(body: Record<string, unknown>): void {
     if (this.reasoningWireMode === 'plain' || this.thinkingLevel === 'off') return;
     const model = this.model.toLowerCase();
-    if (!isGptReasoningModel(model) && !isGlm53FlashModel(model) && !/o[1-9]|reason|codex/.test(model)) return;
+    if (!this.reasoningLevels?.length && !isGptReasoningModel(model) && !isGlm53FlashModel(model) && !/o[1-9]|reason|codex/.test(model)) return;
     const effort: Record<string, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'high', max: 'high', ultra: 'high' };
     // Responses does not stream a displayable reasoning trace by default. Ask
     // for the model-produced summary so the UI can render a thinking block,
     // without exposing the encrypted private chain of thought.
-    body.reasoning = { effort: effort[this.thinkingLevel] || 'medium', summary: 'auto' };
+    body.reasoning = {
+      effort: this.reasoningLevels?.includes(this.thinkingLevel as NonNullable<ProviderConfig['reasoningLevels']>[number])
+        ? this.thinkingLevel : effort[this.thinkingLevel] || 'medium',
+      summary: 'auto',
+    };
   }
 
   private convertMessages(
@@ -728,6 +734,10 @@ export class OpenAIProvider {
   private applyThinkingLevel(body: Record<string, unknown>): void {
     if (this.reasoningWireMode === 'plain') return;
     const level = this.thinkingLevel || 'medium';
+    if (this.reasoningLevels?.length) {
+      if (level !== 'off') body.reasoning_effort = level;
+      return;
+    }
     const model = (this.model || '').toLowerCase();
     const provider = (this.name || '').toLowerCase();
 

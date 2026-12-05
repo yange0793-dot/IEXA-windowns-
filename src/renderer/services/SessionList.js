@@ -401,6 +401,15 @@ function startConversationSync() {
   conversationEventSource.addEventListener('scheduled_task_changed', () => {
     if (typeof loadScheduledTasks === 'function' && scheduledTasksLoaded) void loadScheduledTasks();
   });
+  conversationEventSource.addEventListener('context_settings_changed', () => {
+    void loadContextCompactionSettings();
+    void syncConversationMetadata();
+  });
+  conversationEventSource.addEventListener('session_context_changed', event => {
+    let payload;
+    try { payload = JSON.parse(event.data); } catch { return; }
+    if (payload.sessionId) applySessionContextStatus(payload.sessionId, payload.context || null);
+  });
   conversationEventSource.addEventListener('session_changed', (event) => {
     let payload;
     try { payload = JSON.parse(event.data || '{}'); } catch { return; }
@@ -451,6 +460,7 @@ function startConversationSync() {
   conversationEventSource.onopen = () => {
     if (!eventStreamOpened) { eventStreamOpened = true; return; }
     syncConversationMetadata();
+    void loadContextCompactionSettings();
   };
   conversationEventSource.onerror = () => { syncConversationMetadata(); };
 

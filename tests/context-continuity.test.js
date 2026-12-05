@@ -176,3 +176,49 @@ test('streaming statuses only hit the disk when the size actually moved', () => 
   assert.equal(shouldPersistContextUsage(previous, { ...previous, contextWindow: 200_000 }), true, 'a window change must be recorded');
   assert.equal(shouldPersistContextUsage(null, previous), true, 'the first measurement must be recorded');
 });
+
+test('a rebased natural-chat context updates both caches and survives a runtime switch', t => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM(fs.readFileSync('src/renderer/index.html', 'utf8'), { runScripts: 'outside-only' });
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  require('./helpers/install-i18n')(w);
+  w.eval(`
+    let currentSessionId = 'standard', visibleSessionId = 'standard', latestContextStatus = null;
+    const sessionRuntimes = new Map([['standard', {}], ['natural', {}]]);
+    const contextProgress = document.getElementById('contextProgress');
+    const contextProgressValue = document.getElementById('contextProgressValue');
+    const contextProgressTooltip = document.getElementById('contextProgressTooltip');
+    ${fs.readFileSync('src/renderer/services/TurnUsageView.js', 'utf8')}
+    window.contextFixture = {
+      apply: applySessionContextStatus,
+      cached: id => contextStatusBySession.get(id),
+      runtime: id => sessionRuntimes.get(id),
+      latest: () => latestContextStatus,
+      select(id) {
+        currentSessionId = visibleSessionId = id;
+        latestContextStatus = sessionRuntimes.get(id).latestContextStatus || null;
+        applySessionContextStatus(id, latestContextStatus);
+      },
+    };
+  `);
+  const f = w.contextFixture;
+  const old = { usedTokens: 19421, contextWindow: 128000, compactThreshold: 64000, estimated: true, state: 'ok' };
+  f.apply('standard', { ...old, contextWindow: 1000000, compactThreshold: 800000 });
+  f.apply('natural', old);
+  const standardTitle = w.document.getElementById('contextProgress').title;
+  const updated = { ...old, contextWindow: 1000000, compactThreshold: 800000 };
+  f.apply('natural', updated);
+  assert.equal(w.document.getElementById('contextProgress').title, standardTitle, 'a background update must preserve the visible ring');
+  assert.equal(f.cached('natural').contextWindow, 1000000);
+  assert.equal(f.runtime('natural').latestContextStatus.contextWindow, 1000000);
+  f.select('natural');
+  assert.match(w.document.getElementById('contextProgress').title, /19.4K \/ 1M tokens/);
+  assert.match(w.document.getElementById('contextProgress').title, /80%/);
+  assert.equal(f.latest().contextWindow, 1000000);
+  f.select('standard'); f.select('natural');
+  assert.equal(w.document.getElementById('contextProgressPercent').textContent, '2%');
+  f.apply('natural', null);
+  assert.equal(f.latest(), null, 'clearing accounting must also clear the runtime snapshot');
+  assert.equal(f.runtime('natural').latestContextStatus, null);
+});

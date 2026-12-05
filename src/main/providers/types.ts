@@ -144,6 +144,8 @@ export interface ProviderConfig {
   model: string;
   maxTokens?: number;
   thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  /** Explicit endpoint-supported effort values for gateway model aliases. */
+  reasoningLevels?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>;
   /** Codex Fast wire mode: sends service_tier: priority when the endpoint opted in. */
   fastMode?: boolean;
   /** OpenAI-compatible request envelope selected by the model profile. */

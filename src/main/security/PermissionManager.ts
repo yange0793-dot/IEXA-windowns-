@@ -111,7 +111,8 @@ export class PermissionManager {
       const name = request.tool.name;
       const readOnlyDesktop = name === 'desktop_control'
         && READ_ONLY_DESKTOP_ACTIONS.has(String(request.args.action || 'observe'));
-      if (!PLAN_READ_ONLY_TOOLS.has(name) && !readOnlyDesktop) {
+      const readOnlySettings = name === 'app_settings' && request.args.action === 'get';
+      if (!PLAN_READ_ONLY_TOOLS.has(name) && !readOnlyDesktop && !readOnlySettings) {
         this.audit(request, 'deny');
         throw new IexaError('PERMISSION_DENIED', 'SECURITY',
           `当前为规划模式（只读）：${name} 不会执行。需要动手时请切换到「帮我批准」或「完全访问」。`);
@@ -120,7 +121,8 @@ export class PermissionManager {
       return;
     }
     const requiresApproval = this.mode === 'ask'
-      ? !['todo_write', 'file_read', 'memory_get', 'project_instructions', 'ide_context'].includes(request.tool.name)
+      ? !(request.tool.name === 'app_settings' && request.args.action === 'get')
+        && !['todo_write', 'file_read', 'memory_get', 'project_instructions', 'ide_context'].includes(request.tool.name)
       : this.mode === 'full'
         ? false
         : request.tool.requiresApproval || request.tool.risk === 'high' || request.tool.risk === 'critical';

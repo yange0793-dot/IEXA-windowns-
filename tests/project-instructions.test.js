@@ -59,6 +59,28 @@ test('project junction pointing outside is rejected', async t => {
   await fs.symlink(outside, path.join(f.root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(f.reader.resolve('escape/secret.ts'));
 });
+test('full permission reads an external target without importing unrelated ancestor rules', async t => {
+  const f = await fixture(t);
+  const outside = path.join(f.base, 'external');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(f.base, 'AGENTS.md'), 'UNRELATED_PARENT');
+  await fs.writeFile(path.join(outside, 'AGENTS.md'), 'EXTERNAL_PROJECT_RULE');
+  const runtime = new ToolRuntime({
+    workspaceDir: f.root, memoryDir: path.join(f.base, 'memory'), permissionMode: 'full',
+  });
+  runtime.registerDefaults(); runtime.beginRun();
+  const result = await runtime.execute('project_instructions', {
+    tool_title: 'Read external project guidance', path: outside, kind: 'directory',
+  }, { signal: new AbortController().signal, sessionId: 'full', toolCallId: 'external', workspaceDir: f.root });
+  assert.equal(result.success, true, result.output);
+  assert.match(result.output, /EXTERNAL_PROJECT_RULE/);
+  assert.doesNotMatch(result.output, /UNRELATED_PARENT/);
+  runtime.setPermissionMode('risk');
+  const denied = await runtime.execute('project_instructions', {
+    tool_title: 'Read restricted guidance', path: outside, kind: 'directory',
+  }, { signal: new AbortController().signal, sessionId: 'full', toolCallId: 'restricted', workspaceDir: f.root });
+  assert.equal(denied.success, false);
+});
 test('oversized and invalid UTF-8 rules produce warnings, not partial injection', async t => {
   const f = await fixture(t); await f.write('AGENTS.override.md', 'x'.repeat(16385)); await f.write('AGENTS.md', 'fallback');
   let r = await f.reader.resolve('.'); assert.equal(r.sources.length, 0); assert.match(r.warnings[0], /budget/);

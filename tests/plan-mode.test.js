@@ -61,6 +61,15 @@ test('plan mode allows read-only desktop actions but refuses input actions', asy
   }
 });
 
+test('application settings can be read in plan mode but changes remain blocked', async (t) => {
+  const permissions = manager(fixture(t));
+  await permissions.authorize({ sessionId: 's', tool: tool('app_settings', 'low'), args: { action: 'get' } });
+  await assert.rejects(
+    permissions.authorize({ sessionId: 's', tool: tool('app_settings', 'low'), args: { action: 'update', contextCompactionLimit: 1000000 } }),
+    /规划模式/,
+  );
+});
+
 test('plan mode writes an audit row for both allow and deny', async (t) => {
   const dir = fixture(t);
   const permissions = manager(dir);

@@ -56,7 +56,8 @@ export function shouldUseVisionProxy(
 
 /** Conservative model-id capability registry. Unknown models stay off so a
  * gateway is never sent unsupported reasoning fields by guesswork. */
-export function maxThinkingLevel(provider: string, model: string): ThinkingLevel {
+export function maxThinkingLevel(provider: string, model: string, levels?: readonly ThinkingLevel[]): ThinkingLevel {
+  if (levels?.length) return ORDER.reduce((cap, level) => levels.includes(level) ? level : cap, 'off' as ThinkingLevel);
   const p = String(provider || '').toLowerCase();
   const m = String(model || '').toLowerCase().replace(/[._]/g, '-');
   // DeepSeek V4 is the one DeepSeek generation whose gateway takes a level: it
@@ -87,8 +88,13 @@ export function maxThinkingLevel(provider: string, model: string): ThinkingLevel
   return 'off';
 }
 
-export function clampThinkingLevel(level: string, provider: string, model: string): ThinkingLevel {
+export function clampThinkingLevel(level: string, provider: string, model: string, levels?: readonly ThinkingLevel[]): ThinkingLevel {
   const requested = ORDER.includes(level as ThinkingLevel) ? level as ThinkingLevel : 'off';
+  if (levels?.length) {
+    return ORDER.reduce((selected, candidate) =>
+      levels.includes(candidate) && ORDER.indexOf(candidate) <= ORDER.indexOf(requested) ? candidate : selected,
+    'off' as ThinkingLevel);
+  }
   const cap = maxThinkingLevel(provider, model);
   return ORDER.indexOf(requested) <= ORDER.indexOf(cap) ? requested : cap;
 }
@@ -105,7 +111,8 @@ export type ThinkingWire = 'levels' | 'model-decides' | 'unsupported';
  *   model-decides — the provider sends no level; the model picks its own depth
  *   unsupported   — the model has no reasoning mode, so the control is inert
  */
-export function thinkingWire(provider: string, model: string): ThinkingWire {
+export function thinkingWire(provider: string, model: string, levels?: readonly ThinkingLevel[]): ThinkingWire {
+  if (levels?.length) return 'levels';
   const p = String(provider || '').toLowerCase();
   const m = String(model || '').toLowerCase().replace(/[._]/g, '-');
   // Native providers serialise the level in their own request shape.

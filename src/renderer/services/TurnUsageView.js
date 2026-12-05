@@ -205,9 +205,15 @@ function applySessionContextStatus(sessionId, context) {
   if (sessionId && provided) {
     if (context) contextStatusBySession.set(sessionId, context);
     else contextStatusBySession.delete(sessionId);
+    const runtime = sessionRuntimes.get(sessionId);
+    if (runtime) runtime.latestContextStatus = context || null;
+    if (sessionId === currentSessionId) latestContextStatus = context || null;
   }
   const known = (provided ? context : null) || (sessionId ? contextStatusBySession.get(sessionId) : null);
-  if (!known) { resetContextStatus(); return; }
+  if (!known) {
+    if (!sessionId || sessionId === visibleSessionId) resetContextStatus();
+    return;
+  }
   if (sessionId) contextStatusBySession.set(sessionId, known);
   handleContextStatus(known, sessionId);
 }
@@ -216,6 +222,8 @@ function handleContextStatus(context, sessionId) {
   if (!context || !contextProgress || !contextProgressValue || !contextProgressTooltip) return;
   const owner = sessionId || currentSessionId;
   if (owner) contextStatusBySession.set(owner, context);
+  const runtime = sessionRuntimes.get(owner);
+  if (runtime) runtime.latestContextStatus = context;
   // Background task pressure belongs to its own runtime. Do not repaint the
   // selected conversation's context ring on every foreign SSE event, and do
   // not let a background session become the value a later switch re-applies.

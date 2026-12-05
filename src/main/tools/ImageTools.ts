@@ -14,7 +14,8 @@ import { constants } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { AgentToolDefinition, ToolExecutionResult } from '../providers/types';
-import { resolveScopedPathAsync } from '../security/PathSandbox';
+import { PathSandbox, resolveScopedPathAsync } from '../security/PathSandbox';
+import { PermissionMode } from '../security/PermissionManager';
 import { imageDimensions } from '../vision/ImageMetadata';
 
 /** Conservative ceiling: base64 inflates by ~4/3, and providers cap images around 5 MB. */
@@ -62,12 +63,16 @@ function formatBytes(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-export async function readImageNative(input: Record<string, unknown>, roots: readonly string[]): Promise<ToolExecutionResult> {
+export async function readImageNative(input: Record<string, unknown>, roots: readonly string[], permissionMode?: PermissionMode): Promise<ToolExecutionResult> {
   const requested = String(input.path ?? '').trim();
   if (!requested) return { output: 'Error: path is required.', success: false };
 
   let absolute: string;
-  try { absolute = await resolveScopedPathAsync(requested, roots); }
+  try {
+    absolute = permissionMode === 'full'
+      ? (await new PathSandbox().resolve(requested, { workspaceDir: roots[0], permissionMode })).path
+      : await resolveScopedPathAsync(requested, roots);
+  }
   catch (error) { return { output: `图片路径不可用：${(error as Error).message}`, success: false }; }
 
   let handle;

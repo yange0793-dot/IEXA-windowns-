@@ -17,13 +17,16 @@ const inside = (root: string, file: string): boolean => {
  * Read fresh for every request so edits are visible without restarting the application.
  */
 export class ProjectInstructions {
-  constructor(private readonly root: string) {}
+  constructor(private readonly root: string, private readonly permissionMode?: 'plan' | 'ask' | 'risk' | 'full') {}
 
   async resolve(target = '.', kind: 'file' | 'directory' = 'file'): Promise<ProjectInstructionResult> {
     const sandbox = new PathSandbox();
-    const resolved = await sandbox.resolve(target, { workspaceDir: this.root, mode: 'workspace', allowMissing: true });
-    const root = resolved.workspace;
-    const directory = kind === 'directory' || resolved.path === root ? resolved.path : path.dirname(resolved.path);
+    const resolved = await sandbox.resolve(target, {
+      workspaceDir: this.root, mode: 'workspace', permissionMode: this.permissionMode, allowMissing: true,
+    });
+    const directory = kind === 'directory' || resolved.path === resolved.workspace ? resolved.path : path.dirname(resolved.path);
+    // An explicitly targeted external directory is its own instruction scope.
+    const root = inside(resolved.workspace, directory) ? resolved.workspace : directory;
     const relative = path.relative(root, directory);
     const parts = relative ? relative.split(path.sep) : [];
     if (parts.length > MAX_DEPTH) throw new Error('Project instruction scope exceeds 64 directory levels.');

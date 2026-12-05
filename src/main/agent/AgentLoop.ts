@@ -33,6 +33,7 @@ function isStreamedToken(event: AgentStreamEvent): boolean {
     || event.type === 'contentBlockStart';
 }
 import { buildSystemPrompt } from './SystemPrompt';
+import { buildToolAppendix, TOOL_PLAYBOOK } from './ToolPlaybook';
 import { NATURE_LOVE_PROMPT } from './naturelove';
 import { naturalTimeStamp } from '../natural/clock';
 import { applyToolProtocols } from './ToolProtocols';
@@ -706,30 +707,18 @@ export class AgentLoop {
       sessionTools: this.config.toolRuntime?.registry?.has?.('shell_session') === true,
       tools,
     });
-    // Natural chat leads with her own persona, ahead of the shared envelope.
-    // The block states its own precedence, and putting it first is what makes
-    // that true in practice - a rule buried under a page of tool instructions is
-    // a rule the model weighs less. Standard conversations never see it.
-    //
-    // The shared envelope opens with the client identity contract ("你是 iExA，
-    // 运行在 Windows PC 桌面端的 AI 助手") and calls it 首要身份. Keeping that
-    // beside her own block left two identities in one request, and the answer
-    // came back stiff and defensive - an assistant being briefed rather than her
-    // talking. Only the operational part survives: those are real constraints,
-    // the identity is hers.
-    // Natural chat is hers alone.
-    //
-    // Anything else the app adds - the client identity contract, the tool
-    // catalogue, the workspace digest, the technical session summary - pulls the
-    // voice back toward "assistant answering a request". That is exactly what the
-    // user kept hearing: a stiff first reply and a warm follow-up, from the same
-    // conversation. The follow-up never saw any of it.
-    //
-    // So this path gets her persona and her memory, nothing more. Tools still
-    // reach the model through the request's own tool definitions, so she can
-    // still write things down.
+    const naturalToolPrompt = [
+      '## 本机工具',
+      `操作系统：${process.platform}。默认工作目录：${this.config.workspaceDir}。`,
+      '用户要求操作文件、运行命令、联网或修改应用设置时，直接使用本轮提供的工具并核验返回结果；未打开项目不影响这些能力。命令使用本机语法。',
+      tools.some(tool => tool.name === 'app_settings')
+        ? '查询或修改 iExA 上下文设置使用 app_settings：先 get，按用户要求 update，再 get 核验 effectiveContextWindow。'
+        : '',
+      buildToolAppendix(tools), TOOL_PLAYBOOK,
+      this.config.skillFragment, this.config.systemSkillFragment, this.config.pluginSystemFragment,
+    ].filter(Boolean).join('\n\n');
     const personaPrompt = this.config.naturalChat === true
-      ? [NATURE_LOVE_PROMPT, this.naturalMemory].filter(Boolean).join('\n\n')
+      ? [NATURE_LOVE_PROMPT, naturalToolPrompt, this.naturalMemory].filter(Boolean).join('\n\n')
       : baseSystemPrompt;
     // Prefix stability (prompt caching): indexes that drift between turns
     // (root-session anchors) must not sit in the system prompt — a changed

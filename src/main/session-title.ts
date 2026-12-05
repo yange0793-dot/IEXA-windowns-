@@ -11,6 +11,7 @@ export interface TitleProfile {
   model: string;
   apiKey: string;
   baseURL?: string;
+  apiMode?: 'chat_completions' | 'responses' | 'anthropic_messages';
 }
 
 export interface TitleResult {
@@ -153,6 +154,7 @@ export async function callModelForTitle(
       apiKey: profile.apiKey,
       userAgent: profile.userAgent,
       baseURL: profile.baseURL || undefined,
+      apiMode: profile.apiMode,
     });
   } catch (err) {
     console.error('[TitleGen] provider create failed:', (err as Error).message);

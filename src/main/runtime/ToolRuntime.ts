@@ -257,7 +257,7 @@ export class ToolRuntime {
           return this.shell.execute(String(args.command || ''), Number(args.timeout) || 900, context.signal, requestedShell);
         }
         if (definition.name === 'project_instructions') {
-          const result = await new ProjectInstructions(this.config.workspaceDir).resolve(String(args.path || '.'), args.kind === 'directory' ? 'directory' : 'file');
+          const result = await new ProjectInstructions(this.config.workspaceDir, this.permissionMode).resolve(String(args.path || '.'), args.kind === 'directory' ? 'directory' : 'file');
           return { output: ProjectInstructions.format(result), success: result.warnings.length === 0 };
         }
         if (definition.name === 'web_search') return this.webSearch.search(String(args.query || ''), Number(args.limit) || 8, Number(args.recency_days) || undefined, context.signal);

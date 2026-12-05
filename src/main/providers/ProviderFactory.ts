@@ -26,7 +26,7 @@ export class ProviderFactory {
   static create(config: ProviderConfig): LLMProvider {
     const effectiveConfig = {
       ...config,
-      thinkingLevel: clampThinkingLevel(config.thinkingLevel || 'off', config.type, config.model),
+      thinkingLevel: clampThinkingLevel(config.thinkingLevel || 'off', config.type, config.model, config.reasoningLevels),
     };
     switch (config.type) {
       case 'anthropic':

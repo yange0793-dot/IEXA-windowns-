@@ -145,9 +145,18 @@ version: 1.0.0
 
 用户**尚未打开项目文件夹**。
 - 当前工具默认工作目录：\`${workspaceDir || '(app workspace)'}\`
-- 若任务依赖具体代码仓库，请先提示用户在右侧「项目」面板点击 **打开项目** 选择文件夹
+- 未打开项目不影响在当前工作目录中读写文件、执行终端命令或使用应用设置工具。
+- 用户已提供文件或目录路径时直接检查该路径；只有任务依赖的仓库位置无法确定时，才请用户打开项目或提供路径。
 - 在打开项目之前，避免对未知路径做破坏性写入
 `;
+  const appSettingsSection = options.tools?.some(tool => tool.name === 'app_settings')
+    ? `## 应用设置
+
+- 查询或修改 iExA 的上下文容量、压缩触发点时，先调用 \`app_settings\` 的 \`get\`，按用户要求调用 \`update\`，再读回核验。
+- 这些操作不需要打开项目，也不需要修改配置文件或安装包。不要未检查工具就声称无法修改。
+- 区分应用预算与上游模型容量；以工具返回的 effectiveContextWindow 为准，不凭模型别名、旧摘要或记忆猜测。
+`
+    : '';
 
   // Scratch-file discipline. It lives in the stable request head on purpose:
   // the rule only works if it applies to every turn, and a constant string
@@ -239,6 +248,11 @@ ${sessionTools ? `
 
 ${tempFileSection}
 ${workspaceSection}
+## 本机环境
+
+- 操作系统：\`${process.platform}\`；命令和路径应使用本机语法，非 Windows 不使用 CMD 或 PowerShell 作为默认 Shell。
+
+${appSettingsSection}
 ${hasProject ? buildProjectScopeSection(options.projectScope) : ''}
 ## 项目目录指令
 - 编辑某个目录的文件前，调用 **project_instructions**，传入目标文件 path；目标是目录时设置 kind=directory。

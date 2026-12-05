@@ -25,8 +25,9 @@ import { awaitOrAbort } from './runtime/AbortWait';
 import { STREAM_RATE_VERSION } from './agent/AgentLoop';
 import { ProviderFactory } from './providers/ProviderFactory';
 import { makeAgentTools } from './tools/ToolDefinitions';
+import { appSettingsToolDefinition } from './tools/AppSettingsTool';
 import { XIAONAN_MEMORY_TOOLS } from './xiaonan/MemoryTools';
-import { AgentLoopCallbacks, LLMUsage, ProviderType } from './providers/types';
+import { AgentLoopCallbacks, LLMUsage, ProviderConfig, ProviderType } from './providers/types';
 import { setConfigFile, loadConfig, saveConfig, testConnection, syncAll, listSyncConflicts, previewSyncConflict, resolveSyncConflict, WebDAVConfig } from './webdav-sync';
 import {
   MAX_TITLE_ATTEMPTS,
@@ -51,7 +52,7 @@ import {
 import { TraceStore } from './observability/TraceStore';
 import { JsonStore } from './persistence/JsonStore';
 import { estimateCostUsd, TokenPrice } from './observability/CostTracker';
-import { contextWindowForModel, rehydrateBudgetForWindow } from './agent/ContextCompactor';
+import { compactThresholdForWindow, contextWindowForModel, rehydrateBudgetForWindow } from './agent/ContextCompactor';
 import { SoulStore, checkSoulBodyLimit, normalizeSoulMetadata } from './agent/SoulStore';
 import { BotStore, botSoul, parseBotPackage, convertTobsDescriptor } from './bots/BotStore';
 import { BotTeams } from './bots/BotTeams';
@@ -60,7 +61,7 @@ import { LocalApiAuth, isTLS } from './security/LocalApiAuth';
 import { SessionSearchIndex } from './search/SessionSearchIndex';
 import { UploadRoutes } from './api/UploadRoutes';
 import { MobileTlsListener } from './mobile/MobileTlsListener';
-import { resolveScopedPath } from './security/PathSandbox';
+import { PathSandbox, resolveScopedPath } from './security/PathSandbox';
 import { groupFileChanges, undoFileChanges, undoUnavailable } from './session/FileChangeUndo';
 import { encodeRollbacks, hydrateRollbacks } from './session/RollbackStore';
 import { CheckpointStore, FileChange } from './session/CheckpointStore';
@@ -417,6 +418,10 @@ interface ModelProfile {
   maxOutputTokens?: number;
   /** Endpoint contract: it accepts Codex Fast's service_tier: priority field. */
   fastModeSupported?: boolean;
+  /** Imported endpoint effort contract; model aliases need no name heuristics. */
+  reasoningLevels?: ProviderConfig['reasoningLevels'];
+  /** Initial Fast selection for new conversations on this profile. */
+  fastModeDefault?: boolean;
   /** Wire envelope: /v1/chat/completions or /v1/responses. */
   apiMode?: 'chat_completions' | 'responses' | 'anthropic_messages';
   /** Explicit native image-input capability override for custom model aliases. */
@@ -514,26 +519,90 @@ function getContextCompactionLimit(): number | undefined {
   return normalizeContextCompactionLimit(loadSettings().contextCompactionLimit);
 }
 
-function saveContextCompactionLimit(value: unknown): number | undefined {
-  const limit = normalizeContextCompactionLimit(value);
-  const s = loadSettings();
-  s.contextCompactionLimit = limit;
-  saveSettings(s);
-  invalidateAllAgentsForNextTurn();
-  return limit;
-}
-
 function getContextCompactionThreshold(): number | undefined {
   return normalizeContextCompactionThreshold(loadSettings().contextCompactionThreshold);
 }
 
-function saveContextCompactionThreshold(value: unknown, explicitClear = false): number | undefined {
-  const threshold = explicitClear ? undefined : normalizeContextCompactionThreshold(value);
+function contextCompactionSettings() {
+  return {
+    contextCompactionLimit: getContextCompactionLimit() ?? null,
+    contextCompactionThreshold: getContextCompactionThreshold() ?? null,
+    contextCompactionThresholdDefault: DEFAULT_COMPACTION_THRESHOLD_RATIO,
+  };
+}
+
+/** Shared by the composer and the Agent tool so both persist the same policy. */
+function updateContextCompactionSettings(parsed: Record<string, unknown>) {
+  const hasLimit = Object.hasOwn(parsed, 'contextCompactionLimit') || Object.hasOwn(parsed, 'limit');
+  const hasThreshold = Object.hasOwn(parsed, 'contextCompactionThreshold');
+  if (!hasLimit && !hasThreshold) throw new HttpError(400, '没有要保存的设置');
+  const rawLimit = Object.hasOwn(parsed, 'contextCompactionLimit') ? parsed.contextCompactionLimit : parsed.limit;
+  const limit = normalizeContextCompactionLimit(rawLimit);
+  const threshold = normalizeContextCompactionThreshold(parsed.contextCompactionThreshold);
+  if (hasLimit && rawLimit !== null && rawLimit !== undefined && rawLimit !== 'auto' && limit === undefined) {
+    throw new HttpError(400, '上下文容量需为 128000 到 10000000 之间的整数');
+  }
+  if (hasThreshold && parsed.contextCompactionThreshold !== null && threshold === undefined) {
+    throw new HttpError(400, '压缩触发点需在 50% 到 100% 之间');
+  }
   const s = loadSettings();
-  s.contextCompactionThreshold = threshold;
+  if (hasLimit) s.contextCompactionLimit = limit;
+  if (hasThreshold) s.contextCompactionThreshold = threshold;
   saveSettings(s);
   invalidateAllAgentsForNextTurn();
-  return threshold;
+  const store = loadSessionStore();
+  let changed = false;
+  for (const session of store.sessions) {
+    const profile = s.profiles.find(item => item.id === session.modelBinding?.profileId);
+    if (!profile) continue;
+    const contextWindow = effectiveContextWindow(profile, profile.contextCompactionLimit ?? s.contextCompactionLimit);
+    if (session.modelBinding!.contextWindow !== contextWindow) {
+      session.modelBinding!.contextWindow = contextWindow;
+      changed = true;
+    }
+    refreshSessionContextUsage(session.id, profile, s);
+  }
+  if (changed) saveSessionStore(store);
+  const saved = contextCompactionSettings();
+  broadcastSessionEvent('context_settings_changed', saved);
+  return saved;
+}
+
+function agentAppSettings(sessionId: string) {
+  const profile = profileForSession(sessionId);
+  const session = loadSessionStore().sessions.find(item => item.id === sessionId);
+  const settings = contextCompactionSettings();
+  const effectiveWindow = profile
+    ? effectiveContextWindow(profile, profile.contextCompactionLimit ?? settings.contextCompactionLimit)
+    : null;
+  return {
+    ...settings,
+    effectiveContextWindow: effectiveWindow,
+    compactThreshold: effectiveWindow ? compactThresholdForWindow(effectiveWindow, profile?.maxOutputTokens || 64000,
+      settings.contextCompactionThreshold ?? DEFAULT_COMPACTION_THRESHOLD_RATIO) : null,
+    modelWindowSource: profile?.contextWindow ? 'provider_reported' : 'model_name_estimate',
+    providerReportedContextWindow: profile?.contextWindow ?? null,
+    profileContextCompactionLimit: profile?.contextCompactionLimit ?? null,
+    appliesFrom: 'next_user_turn',
+    sessionModelBinding: session?.modelBinding ?? null,
+    model: profile ? { profileId: profile.id, provider: profile.provider, model: profile.model, apiMode: profile.apiMode } : null,
+    permissionMode: getPermissionMode(),
+    platform: process.platform,
+    workspaceDir: sessionProjectRoot(sessionId) || WORKSPACE_DIR,
+  };
+}
+
+function refreshSessionContextUsage(sessionId: string, profile: ModelProfile, settings: AppSettings): void {
+  if (runningSessionIds.has(sessionId)) return;
+  const status = sessionContextStatus(sessionId);
+  if (!status) return;
+  const contextWindow = effectiveContextWindow(profile, profile.contextCompactionLimit ?? settings.contextCompactionLimit);
+  rememberContextUsage(sessionId, {
+    ...status, contextWindow,
+    compactThreshold: compactThresholdForWindow(contextWindow, profile.maxOutputTokens || 64000,
+      settings.contextCompactionThreshold ?? DEFAULT_COMPACTION_THRESHOLD_RATIO),
+  });
+  broadcastSessionEvent('session_context_changed', { sessionId, context: sessionContextStatus(sessionId) });
 }
 
 function normalizePermissionMode(value: unknown): PermissionMode {
@@ -607,11 +676,9 @@ function profileForSession(sessionId: string): ModelProfile | null {
 function profileSupportsFastMode(profile: ModelProfile | null | undefined): boolean {
   if (!profile?.fastModeSupported) return false;
   const provider = String(profile.provider || '').toLowerCase();
-  const model = String(profile.model || '').toLowerCase();
   const isOpenAICompatible = provider === 'openai' || provider === 'openrouter' || provider === 'custom';
   if (profile.apiMode !== 'responses') return false;
-  const isCodexFamily = /(?:^|[-_/])gpt(?:[-_/]|$)|codex/.test(model);
-  return isOpenAICompatible && isCodexFamily;
+  return isOpenAICompatible;
 }
 
 function maskKey(key: string): string {
@@ -1643,10 +1710,8 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
   const session = loadSessionStoreStrict().sessions.find((item) => item.id === sessionId);
   const bot = session?.botId ? botStore.get(session.botId) : undefined;
   if (session?.botId && !bot) throw new HttpError(409, '此会话关联的 Bot 已删除，历史记录仍保留。');
-  // Natural chat is a conversation, not a task. It gets the same lean shape the
-  // proactive line already uses: no memory preamble, no skill or plugin
-  // catalogue, and a small output cap. That is where the unprompted replies get
-  // their speed from, and the same savings apply to a reply the user asked for.
+  // Conversation style and tool access are independent. Both user-initiated
+  // modes use the same tool runtime and permission policy.
   const naturalSession = session?.natural === true;
   // 建实例时再确认一次：调用方看到的模式和磁盘上的模式必须一致。
   // 中间被改过就报错，不能带着错的 prompt 建出来。
@@ -1654,17 +1719,7 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
     throw new HttpError(409, '会话模式在建 Agent 时发生变化，请重试。');
   }
   const useFastMode = session?.fastModeEnabled === true && profileSupportsFastMode(profile);
-  // Natural chat runs with reasoning off, matching the unprompted path.
-  //
-  // The two paths used to differ here: a reply used the global setting (high),
-  // so the model reasoned for thousands of tokens before answering - and
-  // reasoning output reads as analysis, which is the "人生大道理" voice. The
-  // unprompted lines defaulted to off and sounded like talking. One setting for
-  // both, and the one that sounds like her.
-  // Natural chat runs with reasoning off - the user never enabled it, and any
-  // reasoning budget is spent before the first visible character. 语气和规则
-  // 优先级由人格块保证，不靠思考档位。
-  const turnThinkingLevel = naturalSession ? 'off' : getThinkingLevel();
+  const turnThinkingLevel = getThinkingLevel();
   const provider = ProviderFactory.create({
     type: profile.provider as ProviderType,
     name: profile.provider,
@@ -1672,7 +1727,8 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
     apiKey: profile.apiKey,
     userAgent: profile.userAgent,
     baseURL: profile.baseURL || undefined,
-    thinkingLevel: clampThinkingLevel(turnThinkingLevel, profile.provider, profile.model),
+    thinkingLevel: clampThinkingLevel(turnThinkingLevel, profile.provider, profile.model, profile.reasoningLevels),
+    reasoningLevels: profile.reasoningLevels,
     fastMode: useFastMode,
     apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions',
   });
@@ -1687,12 +1743,7 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
     provider,
     workspaceDir: toolCwd,
     memoryDir: bot ? botStore.memoryDir(bot.id) : (naturalSession ? NATURE_MEMORY_DIR : MEMORY_DIR),
-    // Natural chat carries no task tools - it is a conversation. Memory is the
-    // exception: that is exactly where a person says the things worth keeping,
-    // and she decides on her own whether a line belongs there.
-    allowedToolNames: bot
-      ? (bot.allowedTools || [])
-      : (naturalSession ? ['memory_write', 'memory_get'] : undefined),
+    allowedToolNames: bot ? (bot.allowedTools || []) : undefined,
     memoryEnabled: true,
     // The context policy must reserve against the route's actual output cap.
     maxTokens: profile.maxOutputTokens || 64000,
@@ -1702,10 +1753,10 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
     naturalChat: naturalSession,
     hasProject: !!projectRoot,
     projectName: projectRoot ? path.basename(projectRoot) : null,
-    skillFragment: naturalSession ? '' : skillStore.skillPromptFragment(),
-    systemSkillFragment: naturalSession ? '' : skillStore.systemPromptFragment(),
-    pluginSystemFragment: naturalSession ? '' : pluginManager.systemPromptFragment().text,
-    pluginProtocols: naturalSession ? {} : pluginManager.toolProtocols(),
+    skillFragment: skillStore.skillPromptFragment(),
+    systemSkillFragment: skillStore.systemPromptFragment(),
+    pluginSystemFragment: pluginManager.systemPromptFragment().text,
+    pluginProtocols: pluginManager.toolProtocols(),
     skillsDir,
     soul: bot ? botSoul(soulStore.load(), bot) : soulStore.load(),
     shellSessions,
@@ -1750,6 +1801,19 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
     subAgentDir: path.join(WORKSPACE_DIR, '.iexa-subagents'),
     onSubAgentChange: (agent) => broadcastSessionEvent('subagent_changed', { sessionId, agent }),
     onSubAgentUsage: (usage) => recordTokenUsage(profile, usage), auditDir: path.join(WORKSPACE_DIR, '.iexa-audit'), traceDir: TRACES_DIR, hooks: () => loadHookSpecs(WORKSPACE_DIR) });
+  agent.registerDynamicTool(appSettingsToolDefinition, async (args) => {
+    try {
+      if (args.action === 'update') {
+        const patch: Record<string, unknown> = {};
+        if (Object.hasOwn(args, 'contextCompactionLimit')) patch.contextCompactionLimit = args.contextCompactionLimit === 0 ? null : args.contextCompactionLimit;
+        if (Object.hasOwn(args, 'compactionThresholdPercent')) patch.contextCompactionThreshold = args.compactionThresholdPercent === 0 ? null : args.compactionThresholdPercent;
+        updateContextCompactionSettings(patch);
+      }
+      return { success: true, output: JSON.stringify(agentAppSettings(sessionId), null, 2) };
+    } catch (error) {
+      return { success: false, output: (error as Error).message };
+    }
+  }, { risk: 'low', parallelSafe: false, requiresApproval: false });
   if (agentCache.size >= 32) {
     const idle = [...agentCache.keys()].find(id => !runningSessionIds.has(id) && !agentCache.get(id)?.hasBackgroundWork());
     if (!idle) throw new HttpError(429, '活动会话配额已满。');
@@ -1844,6 +1908,10 @@ function finishPendingAgentInvalidation(sessionId: string): void {
   if (agentCache.get(sessionId)?.hasBackgroundWork()) return;
   if (!pendingAgentInvalidation.delete(sessionId)) return;
   agentCache.delete(sessionId);
+  const settings = loadSettings();
+  const binding = loadSessionStore().sessions.find(item => item.id === sessionId)?.modelBinding;
+  const profile = settings.profiles.find(item => item.id === binding?.profileId);
+  if (profile) refreshSessionContextUsage(sessionId, profile, settings);
 }
 
 function clearPermissionSubscription(sessionId: string): void {
@@ -2231,6 +2299,7 @@ async function generateNaturalMessage(sessionId: string): Promise<boolean> {
       apiKey: profile.apiKey,
       userAgent: profile.userAgent,
       baseURL: profile.baseURL || undefined,
+      apiMode: profile.apiMode,
     });
   } catch (error) {
     console.error('[NaturalChat] provider create failed:', (error as Error).message);
@@ -2597,6 +2666,7 @@ async function generateSessionTitleIfNeeded(opts: {
   console.log(`[TitleGen] attempt ${s.titleGenAttempts}/${MAX_TITLE_ATTEMPTS} session=${opts.sessionId}`);
   const result = await callModelForTitle(
     {
+      apiMode: profile.apiMode,
       provider: profile.provider,
       model: profile.model,
       apiKey: profile.apiKey,
@@ -3205,6 +3275,7 @@ function createServer(auth: LocalApiAuth): http.Server {
           updated: now,
           messageCount: 0,
           modelBinding: initialProfile ? modelBindingForProfile(initialProfile) : undefined,
+          fastModeEnabled: initialProfile?.fastModeDefault === true && profileSupportsFastMode(initialProfile),
           projectRoot: projectRoot || '',
           projectName: projectRoot ? path.basename(projectRoot) : '无项目',
           pinned: false,
@@ -3629,7 +3700,8 @@ function createServer(auth: LocalApiAuth): http.Server {
           apiKey: profile.apiKey,
           userAgent: profile.userAgent,
           baseURL: profile.baseURL || undefined,
-          thinkingLevel: clampThinkingLevel(getThinkingLevel(), profile.provider, profile.model),
+          thinkingLevel: clampThinkingLevel(getThinkingLevel(), profile.provider, profile.model, profile.reasoningLevels),
+          reasoningLevels: profile.reasoningLevels,
           fastMode: session?.fastModeEnabled === true && profileSupportsFastMode(profile),
           apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions',
         });
@@ -3780,11 +3852,8 @@ function createServer(auth: LocalApiAuth): http.Server {
           else naturalChat.markUserTurnQuiet(sessionId);
         }
         const naturalTurn = naturalTurnContext;
-        // A chat does not need to deliberate: reasoning tokens are pure latency
-        // before the first visible character, and natural chat wants the first
-        // character immediately.
-        const turnThinkingLevel = naturalTurn ? 'off' : getThinkingLevel();
-        const effectiveThinkingLevel = clampThinkingLevel(turnThinkingLevel, profile.provider, profile.model);
+        const turnThinkingLevel = getThinkingLevel();
+        const effectiveThinkingLevel = clampThinkingLevel(turnThinkingLevel, profile.provider, profile.model, profile.reasoningLevels);
 
         // Soft-cancel any in-flight turn but keep agent so multi-turn memory stays warm.
         // If none exists (app restart / first message), create and hydrate from disk.
@@ -3914,7 +3983,10 @@ ${recentMemories}
               const candidates = path.isAbsolute(requested)
                 ? [path.resolve(requested)]
                 : allowedRoots.map((root) => path.resolve(root, requested));
-              const source = resolveScopedPath(candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0] || '', allowedRoots);
+              const requestedSource = candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0] || '';
+              const source = getPermissionMode() === 'full'
+                ? new PathSandbox().resolveSync(requestedSource, { workspaceDir: allowedRoots[0], permissionMode: 'full' }).path
+                : resolveScopedPath(requestedSource, allowedRoots);
               if (isPrivateFile(source)) throw new Error('图片路径不在展示范围。');
               const mimeType = imageMimeType(source);
               if (!mimeType || !fs.existsSync(source) || !fs.statSync(source).isFile()) throw new Error('未找到可识别的图片文件。');
@@ -3929,7 +4001,7 @@ ${recentMemories}
             const roots = [getProjectRoot() || WORKSPACE_DIR, WORKSPACE_DIR]
               .filter((value): value is string => Boolean(value))
               .map((value) => path.resolve(value));
-            return readImageNative(args, roots);
+            return readImageNative(args, roots, getPermissionMode());
           }, { risk: 'low', parallelSafe: true, cancellable: false, requiresApproval: false });
         }
         const mcpBindings = activeMcpAgentBindings();
@@ -3956,27 +4028,20 @@ ${recentMemories}
         for (const binding of pluginBindings) {
           agent.registerDynamicTool(binding.definition, (args, context) => pluginManager.invoke(binding.pluginId, binding.localName, args, context.signal));
         }
-        const availableTools = [...makeAgentTools(true, { shellSession: true, jobs: true, goal: true, bots: true, scheduledTasks: true }), ...agent.toolDefinitions().filter(tool => ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent', ...(hasIDEContext ? ['ide_context'] : [])].includes(tool.name)), ...(visionProfile && useVisionProxy ? [{
-          name: 'read_image', description: `Use the configured vision model ${visionProfile.name} to inspect an image file. It returns factual description and OCR text.`,
-          parameters: { path: { type: 'string' as const, description: 'Absolute image file path.' }, prompt: { type: 'string' as const, description: 'Optional image question.' } },
-          required: ['path'], propertyOrdering: ['path', 'prompt'],
-        }] : []), ...mcpBindings.map((binding) => ({
-          name: binding.name,
-          description: `${binding.description}。arguments_json 必须是传给该 MCP 工具的 JSON 对象字符串。`,
-          parameters: { arguments_json: { type: 'string' as const, description: 'JSON object arguments for this MCP tool.' } },
-          required: ['arguments_json'], propertyOrdering: ['arguments_json'],
-        })), ...pluginBindings.map((binding) => binding.definition)];
+        const visibleToolNames = new Set([
+          ...allAgentToolNames(), 'app_settings',
+          'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
+          ...(hasIDEContext ? ['ide_context'] : []),
+          ...(useVisionProxy || modelSupportsVision(profile.provider, profile.model, profile.visionCapability) ? ['read_image'] : []),
+          ...mcpBindings.map(binding => binding.name),
+          ...pluginBindings.map(binding => binding.definition.name),
+        ]);
+        const availableTools = agent.toolDefinitions().filter(tool => visibleToolNames.has(tool.name));
         const allowedForBot = botSession?.botId ? new Set(botStore.get(botSession.botId)?.allowedTools || []) : null;
         const tools = toolsAllowedForDevice(availableTools, mobileDevice).filter(tool => !allowedForBot || allowedForBot.has(tool.name));
-        // Natural chat sends only her own two tools.
-        //
-        // `allowedToolNames` limits execution, not the schema: this array still
-        // carried all 25 definitions, so she was reading a full English tool
-        // manual beside her own persona - the reason a reply could still come
-        // back sounding briefed. Nothing else is offered, so nothing else can be
-        // called; her memory tools keep working because the names are unchanged
-        // and ToolRuntime still routes them.
-        const toolsForTurn = naturalTurn ? XIAONAN_MEMORY_TOOLS : tools;
+        const toolsForTurn = naturalTurn
+          ? tools.map(tool => XIAONAN_MEMORY_TOOLS.find(memoryTool => memoryTool.name === tool.name) || tool)
+          : tools;
 
         // Process attachments: save to workspace, prepare for agent
         const attachDir = path.join(WORKSPACE_DIR, 'uploads', sessionId);
@@ -4566,8 +4631,8 @@ ${recentMemories}
         const masked = s.profiles.map(p => ({
           ...p,
           apiKey: maskKey(p.apiKey),
-          maxThinkingLevel: maxThinkingLevel(p.provider, p.model),
-          thinkingWire: thinkingWire(p.provider, p.model),
+          maxThinkingLevel: maxThinkingLevel(p.provider, p.model, p.reasoningLevels),
+          thinkingWire: thinkingWire(p.provider, p.model, p.reasoningLevels),
           supportsFastMode: profileSupportsFastMode(p),
         }));
         jsonReply(res, 200, {
@@ -4607,12 +4672,18 @@ ${recentMemories}
             // Older clients omit this field; preserve a manually selected capability.
             if (profile.visionCapability === undefined) profile.visionCapability = s.profiles[idx].visionCapability;
             if (profile.tokenPrice === undefined) profile.tokenPrice = s.profiles[idx].tokenPrice;
+            if (profile.reasoningLevels === undefined) profile.reasoningLevels = s.profiles[idx].reasoningLevels;
+            if (profile.fastModeDefault === undefined) profile.fastModeDefault = s.profiles[idx].fastModeDefault;
             s.profiles[idx] = profile;
           }
           else s.profiles.push(profile);
           profile.visionCapability = profile.visionCapability === 'native' || profile.visionCapability === 'text'
             ? profile.visionCapability
             : 'auto';
+          profile.reasoningLevels = Array.isArray(profile.reasoningLevels)
+            ? [...new Set(profile.reasoningLevels.filter(level => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(level)))]
+            : undefined;
+          profile.fastModeDefault = profile.fastModeDefault === true && profileSupportsFastMode(profile);
           if (!s.activeProfileId) s.activeProfileId = profile.id;
           const incomingRates = profile.tokenPrice as Partial<TokenPrice> | null | undefined;
           if (incomingRates && typeof incomingRates === 'object') {
@@ -4723,39 +4794,16 @@ ${recentMemories}
     // ===== Context compaction ceiling (auto / 128K / 256K / 384K / 768K / 1M) =====
     if (url.pathname === '/api/context-compaction') {
       if (req.method === 'GET') {
-        jsonReply(res, 200, {
-          contextCompactionLimit: getContextCompactionLimit() ?? null,
-          contextCompactionThreshold: getContextCompactionThreshold() ?? null,
-          contextCompactionThresholdDefault: DEFAULT_COMPACTION_THRESHOLD_RATIO,
-        });
+        jsonReply(res, 200, contextCompactionSettings());
         return;
       }
       if (req.method === 'PUT' || req.method === 'POST') {
         const body = await readBody(req);
         try {
           const parsed = JSON.parse(body) as Record<string, unknown>;
-          const hasLimit = Object.hasOwn(parsed, 'contextCompactionLimit') || Object.hasOwn(parsed, 'limit');
-          const hasThreshold = Object.hasOwn(parsed, 'contextCompactionThreshold');
-          if (!hasLimit && !hasThreshold) { jsonReply(res, 400, { error: '没有要保存的设置' }); return; }
-          // A rejected value must fail loudly. Silently falling back to 自动 hides
-          // a typo behind a setting that looks applied but is not.
-          const rawLimit = Object.hasOwn(parsed, 'contextCompactionLimit') ? parsed.contextCompactionLimit : parsed.limit;
-          if (hasLimit && rawLimit !== null && rawLimit !== undefined && rawLimit !== 'auto' && normalizeContextCompactionLimit(rawLimit) === undefined) {
-            jsonReply(res, 400, { error: '上下文容量需为 128000 到 10000000 之间的整数' });
-            return;
-          }
-          if (hasThreshold && parsed.contextCompactionThreshold !== null && normalizeContextCompactionThreshold(parsed.contextCompactionThreshold) === undefined) {
-            jsonReply(res, 400, { error: '压缩触发点需在 50% 到 100% 之间' });
-            return;
-          }
-          const limit = hasLimit ? saveContextCompactionLimit(rawLimit) : getContextCompactionLimit();
-          const threshold = hasThreshold
-            ? saveContextCompactionThreshold(parsed.contextCompactionThreshold)
-            : getContextCompactionThreshold();
-          for (const agent of agentCache.values()) agent.setCompactionThresholdRatio(threshold ?? DEFAULT_COMPACTION_THRESHOLD_RATIO);
-          jsonReply(res, 200, { ok: true, contextCompactionLimit: limit ?? null, contextCompactionThreshold: threshold ?? null });
-        } catch {
-          jsonReply(res, 400, { error: '无效的 JSON' });
+          jsonReply(res, 200, { ok: true, ...updateContextCompactionSettings(parsed) });
+        } catch (error) {
+          jsonReply(res, error instanceof HttpError ? error.status : 400, { error: error instanceof HttpError ? error.message : '无效的 JSON' });
         }
         return;
       }
