@@ -6,6 +6,7 @@ export declare class OpenAIProvider {
     private userAgent?;
     private baseURL;
     private thinkingLevel;
+    private reasoningLevels?;
     /** True only after server-side model/endpoint capability validation. */
     private fastMode;
     private apiMode;

@@ -53,7 +53,9 @@ function shouldUseVisionProxy(activeProvider, activeModel, hasVisionProfile, sam
 }
 /** Conservative model-id capability registry. Unknown models stay off so a
  * gateway is never sent unsupported reasoning fields by guesswork. */
-function maxThinkingLevel(provider, model) {
+function maxThinkingLevel(provider, model, levels) {
+    if (levels?.length)
+        return ORDER.reduce((cap, level) => levels.includes(level) ? level : cap, 'off');
     const p = String(provider || '').toLowerCase();
     const m = String(model || '').toLowerCase().replace(/[._]/g, '-');
     // DeepSeek V4 is the one DeepSeek generation whose gateway takes a level: it
@@ -91,8 +93,11 @@ function maxThinkingLevel(provider, model) {
         return 'high';
     return 'off';
 }
-function clampThinkingLevel(level, provider, model) {
+function clampThinkingLevel(level, provider, model, levels) {
     const requested = ORDER.includes(level) ? level : 'off';
+    if (levels?.length) {
+        return ORDER.reduce((selected, candidate) => levels.includes(candidate) && ORDER.indexOf(candidate) <= ORDER.indexOf(requested) ? candidate : selected, 'off');
+    }
     const cap = maxThinkingLevel(provider, model);
     return ORDER.indexOf(requested) <= ORDER.indexOf(cap) ? requested : cap;
 }
@@ -106,7 +111,9 @@ function clampThinkingLevel(level, provider, model) {
  *   model-decides — the provider sends no level; the model picks its own depth
  *   unsupported   — the model has no reasoning mode, so the control is inert
  */
-function thinkingWire(provider, model) {
+function thinkingWire(provider, model, levels) {
+    if (levels?.length)
+        return 'levels';
     const p = String(provider || '').toLowerCase();
     const m = String(model || '').toLowerCase().replace(/[._]/g, '-');
     // Native providers serialise the level in their own request shape.

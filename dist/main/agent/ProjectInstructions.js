@@ -50,14 +50,19 @@ const inside = (root, file) => {
  */
 class ProjectInstructions {
     root;
-    constructor(root) {
+    permissionMode;
+    constructor(root, permissionMode) {
         this.root = root;
+        this.permissionMode = permissionMode;
     }
     async resolve(target = '.', kind = 'file') {
         const sandbox = new PathSandbox_1.PathSandbox();
-        const resolved = await sandbox.resolve(target, { workspaceDir: this.root, mode: 'workspace', allowMissing: true });
-        const root = resolved.workspace;
-        const directory = kind === 'directory' || resolved.path === root ? resolved.path : path.dirname(resolved.path);
+        const resolved = await sandbox.resolve(target, {
+            workspaceDir: this.root, mode: 'workspace', permissionMode: this.permissionMode, allowMissing: true,
+        });
+        const directory = kind === 'directory' || resolved.path === resolved.workspace ? resolved.path : path.dirname(resolved.path);
+        // An explicitly targeted external directory is its own instruction scope.
+        const root = inside(resolved.workspace, directory) ? resolved.workspace : directory;
         const relative = path.relative(root, directory);
         const parts = relative ? relative.split(path.sep) : [];
         if (parts.length > MAX_DEPTH)

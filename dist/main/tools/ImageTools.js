@@ -95,13 +95,15 @@ exports.readImageToolDefinition = {
 function formatBytes(bytes) {
     return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
-async function readImageNative(input, roots) {
+async function readImageNative(input, roots, permissionMode) {
     const requested = String(input.path ?? '').trim();
     if (!requested)
         return { output: 'Error: path is required.', success: false };
     let absolute;
     try {
-        absolute = await (0, PathSandbox_1.resolveScopedPathAsync)(requested, roots);
+        absolute = permissionMode === 'full'
+            ? (await new PathSandbox_1.PathSandbox().resolve(requested, { workspaceDir: roots[0], permissionMode })).path
+            : await (0, PathSandbox_1.resolveScopedPathAsync)(requested, roots);
     }
     catch (error) {
         return { output: `图片路径不可用：${error.message}`, success: false };

@@ -18,6 +18,7 @@ class OpenAIProvider {
     userAgent;
     baseURL;
     thinkingLevel;
+    reasoningLevels;
     /** True only after server-side model/endpoint capability validation. */
     fastMode;
     apiMode;
@@ -32,6 +33,7 @@ class OpenAIProvider {
         this.userAgent = config.userAgent;
         this.baseURL = config.baseURL || 'https://api.openai.com';
         this.thinkingLevel = config.thinkingLevel || 'medium';
+        this.reasoningLevels = config.reasoningLevels;
         this.fastMode = config.fastMode === true;
         this.apiMode = config.apiMode === 'responses' ? 'responses' : 'chat_completions';
     }
@@ -624,13 +626,17 @@ class OpenAIProvider {
         if (this.reasoningWireMode === 'plain' || this.thinkingLevel === 'off')
             return;
         const model = this.model.toLowerCase();
-        if (!(0, ModelCapabilities_1.isGptReasoningModel)(model) && !(0, ModelCapabilities_1.isGlm53FlashModel)(model) && !/o[1-9]|reason|codex/.test(model))
+        if (!this.reasoningLevels?.length && !(0, ModelCapabilities_1.isGptReasoningModel)(model) && !(0, ModelCapabilities_1.isGlm53FlashModel)(model) && !/o[1-9]|reason|codex/.test(model))
             return;
         const effort = { low: 'low', medium: 'medium', high: 'high', xhigh: 'high', max: 'high', ultra: 'high' };
         // Responses does not stream a displayable reasoning trace by default. Ask
         // for the model-produced summary so the UI can render a thinking block,
         // without exposing the encrypted private chain of thought.
-        body.reasoning = { effort: effort[this.thinkingLevel] || 'medium', summary: 'auto' };
+        body.reasoning = {
+            effort: this.reasoningLevels?.includes(this.thinkingLevel)
+                ? this.thinkingLevel : effort[this.thinkingLevel] || 'medium',
+            summary: 'auto',
+        };
     }
     convertMessages(messages, systemPrompt) {
         const result = [];
@@ -727,6 +733,11 @@ class OpenAIProvider {
         if (this.reasoningWireMode === 'plain')
             return;
         const level = this.thinkingLevel || 'medium';
+        if (this.reasoningLevels?.length) {
+            if (level !== 'off')
+                body.reasoning_effort = level;
+            return;
+        }
         const model = (this.model || '').toLowerCase();
         const provider = (this.name || '').toLowerCase();
         // DeepSeek-compatible gateways do not share one request contract. In

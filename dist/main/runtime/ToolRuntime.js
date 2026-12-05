@@ -353,7 +353,7 @@ class ToolRuntime {
                     return this.shell.execute(String(args.command || ''), Number(args.timeout) || 900, context.signal, requestedShell);
                 }
                 if (definition.name === 'project_instructions') {
-                    const result = await new ProjectInstructions_1.ProjectInstructions(this.config.workspaceDir).resolve(String(args.path || '.'), args.kind === 'directory' ? 'directory' : 'file');
+                    const result = await new ProjectInstructions_1.ProjectInstructions(this.config.workspaceDir, this.permissionMode).resolve(String(args.path || '.'), args.kind === 'directory' ? 'directory' : 'file');
                     return { output: ProjectInstructions_1.ProjectInstructions.format(result), success: result.warnings.length === 0 };
                 }
                 if (definition.name === 'web_search')

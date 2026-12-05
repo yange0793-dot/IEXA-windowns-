@@ -15,8 +15,8 @@ export declare function modelSupportsVision(provider: string, model: string, cap
 export declare function shouldUseVisionProxy(activeProvider: string, activeModel: string, hasVisionProfile: boolean, sameProfile: boolean, capability?: VisionCapability): boolean;
 /** Conservative model-id capability registry. Unknown models stay off so a
  * gateway is never sent unsupported reasoning fields by guesswork. */
-export declare function maxThinkingLevel(provider: string, model: string): ThinkingLevel;
-export declare function clampThinkingLevel(level: string, provider: string, model: string): ThinkingLevel;
+export declare function maxThinkingLevel(provider: string, model: string, levels?: readonly ThinkingLevel[]): ThinkingLevel;
+export declare function clampThinkingLevel(level: string, provider: string, model: string, levels?: readonly ThinkingLevel[]): ThinkingLevel;
 export type ThinkingWire = 'levels' | 'model-decides' | 'unsupported';
 /**
  * Whether a chosen level reaches the model at all.
@@ -28,5 +28,5 @@ export type ThinkingWire = 'levels' | 'model-decides' | 'unsupported';
  *   model-decides — the provider sends no level; the model picks its own depth
  *   unsupported   — the model has no reasoning mode, so the control is inert
  */
-export declare function thinkingWire(provider: string, model: string): ThinkingWire;
+export declare function thinkingWire(provider: string, model: string, levels?: readonly ThinkingLevel[]): ThinkingWire;
 //# sourceMappingURL=ModelCapabilities.d.ts.map

@@ -128,6 +128,7 @@ async function callModelForTitle(profile, conversationSummary) {
             apiKey: profile.apiKey,
             userAgent: profile.userAgent,
             baseURL: profile.baseURL || undefined,
+            apiMode: profile.apiMode,
         });
     }
     catch (err) {

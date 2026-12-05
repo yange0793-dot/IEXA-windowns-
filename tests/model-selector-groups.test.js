@@ -27,8 +27,12 @@ async function fixture(t) {
   w.eval(`
     const API_BASE = '';
     const THINKING_LEVELS = { off: {}, low: {}, medium: {}, high: {}, xhigh: {}, max: {}, ultra: {} };
-    let currentSessionId = 'session', isProcessing = false, currentThinkingLevel = 'max';
-    let sessionsCache = [{ id: 'session', modelBinding: { profileId: 'omniai-sol' } }];
+    let currentSessionId = 'session', visibleSessionId = 'session', isProcessing = false, currentThinkingLevel = 'max';
+    let sessionsCache = [
+      { id: 'session', modelBinding: { profileId: 'omniai-sol' } },
+      { id: 'other', modelBinding: { profileId: 'casa' } },
+      { id: 'blank', modelSelectionRequired: true },
+    ];
     const escapeHtml = value => {
       const span = document.createElement('span'); span.textContent = value; return span.innerHTML;
     };
@@ -41,6 +45,7 @@ async function fixture(t) {
       open: setModelMenuOpen,
       busy: value => { isProcessing = value; },
       selected: () => sessionsCache[0].modelBinding.profileId,
+      showSession: async id => { visibleSessionId = id; await refreshModelSelector(); },
     };
     initModelSelectorControl();
   `);
@@ -115,4 +120,16 @@ test('keyboard navigation goes into and back out of a provider; a busy conversat
   assert.equal(w.picker.selected(), 'omniai-sol');
   assert.equal(calls.some(call => call.method === 'PUT'), false);
   assert.match(w.lastError, /正在执行/);
+});
+
+test('provider highlighting follows the visible session and stays empty for an unbound chat', async t => {
+  const { w, list } = await fixture(t);
+  await w.picker.showSession('other');
+  w.picker.open(true);
+  assert.equal(list().querySelector('.is-active').dataset.provider, 'casa');
+  list().querySelector('[data-provider="casa"]').click();
+  assert.equal(list().querySelector('[aria-selected="true"]').dataset.id, 'casa');
+  await w.picker.showSession('blank');
+  assert.equal(list().querySelectorAll('.is-active').length, 0);
+  assert.equal(w.document.getElementById('modelSelectorLabel').textContent, '请选择模型');
 });

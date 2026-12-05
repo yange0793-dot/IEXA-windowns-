@@ -1,4 +1,5 @@
 import { AgentToolDefinition, ToolExecutionResult } from '../providers/types';
+import { PermissionMode } from '../security/PermissionManager';
 /** Conservative ceiling: base64 inflates by ~4/3, and providers cap images around 5 MB. */
 export declare const MAX_READ_IMAGE_BYTES: number;
 /** Detect the real format from magic bytes; never trust the extension alone. */
@@ -19,5 +20,5 @@ export declare const readImageParameters: {
     };
 };
 export declare const readImageToolDefinition: AgentToolDefinition;
-export declare function readImageNative(input: Record<string, unknown>, roots: readonly string[]): Promise<ToolExecutionResult>;
+export declare function readImageNative(input: Record<string, unknown>, roots: readonly string[], permissionMode?: PermissionMode): Promise<ToolExecutionResult>;
 //# sourceMappingURL=ImageTools.d.ts.map

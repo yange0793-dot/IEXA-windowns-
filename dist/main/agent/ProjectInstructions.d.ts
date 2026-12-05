@@ -15,7 +15,8 @@ export interface ProjectInstructionResult {
  */
 export declare class ProjectInstructions {
     private readonly root;
-    constructor(root: string);
+    private readonly permissionMode?;
+    constructor(root: string, permissionMode?: "plan" | "ask" | "risk" | "full" | undefined);
     resolve(target?: string, kind?: 'file' | 'directory'): Promise<ProjectInstructionResult>;
     static format(result: ProjectInstructionResult): string;
 }

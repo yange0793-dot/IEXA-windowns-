@@ -99,7 +99,7 @@ const withoutDescriptions = value => Array.isArray(value)
 test('both user conversation modes receive and execute the full tool surface without a project', async () => {
   let standardContract;
   for (const natural of [false, true]) {
-    const { session } = await api('/api/sessions', 'POST', { natural });
+    const { session } = await api('/api/sessions', 'POST', { natural, profileId: 'fixture' });
     const destination = path.join(directory, natural ? 'natural.txt' : 'standard.txt');
     const image = path.join(directory, 'fixture.png');
     fs.writeFileSync(image, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=', 'base64'));
@@ -141,7 +141,7 @@ test('both user conversation modes receive and execute the full tool surface wit
 });
 
 test('tool updates rebase old bindings and usage, including the turn making the update', async () => {
-  const { session } = await api('/api/sessions', 'POST', {});
+  const { session } = await api('/api/sessions', 'POST', { profileId: 'fixture' });
   await turn(session.id);
   const before = JSON.parse(fs.readFileSync(contextFile(session.id), 'utf8'));
   assert.equal(before.usage.contextWindow, 128000);
@@ -177,7 +177,7 @@ test('an explicit provider window remains the ceiling after a global capacity ch
     baseURL: `http://127.0.0.1:${upstream.address().port}`, contextWindow: 200000, maxOutputTokens: 512,
   });
   await api('/api/profiles', 'PUT', { activeProfileId: 'limited' });
-  const { session } = await api('/api/sessions', 'POST', {});
+  const { session } = await api('/api/sessions', 'POST', { profileId: 'limited' });
   await api('/api/context-compaction', 'PUT', { contextCompactionLimit: 2000000 });
   const events = await turn(session.id, [call('limited', 'app_settings', { action: 'get' })]);
   const settings = JSON.parse(events.find(event => event.type === 'tool_result').data.output);
@@ -205,7 +205,7 @@ test('imported Codex alias preserves max effort and Fast on both conversation mo
   assert.equal(imported.thinkingWire, 'levels');
   assert.equal(imported.supportsFastMode, true);
   for (const natural of [false, true]) {
-    const { session } = await api('/api/sessions', 'POST', { natural });
+    const { session } = await api('/api/sessions', 'POST', { natural, profileId: profile.id });
     if (session.modelBinding.profileId !== profile.id) {
       await api(`/api/sessions/${session.id}/model`, 'PUT', { profileId: profile.id });
       await api(`/api/sessions/${session.id}/fast`, 'PUT', { enabled: true });

@@ -4,6 +4,7 @@ export interface TitleProfile {
     model: string;
     apiKey: string;
     baseURL?: string;
+    apiMode?: 'chat_completions' | 'responses' | 'anthropic_messages';
 }
 export interface TitleResult {
     title: string;

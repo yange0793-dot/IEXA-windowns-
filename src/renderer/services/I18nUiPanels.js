@@ -104,6 +104,7 @@
     'model.backToProviders': { zh: '返回渠道', en: 'Back to providers', ja: 'プロバイダーに戻る' },
     'model.modelCount': { zh: '{count} 个模型', en: '{count} models', ja: '{count} モデル' },
     'model.addInSettings': { zh: '请在设置中添加模型', en: 'Add a model in Settings', ja: '設定でモデルを追加してください' },
+    'model.choose': { zh: '请选择模型', en: 'Select a model', ja: 'モデルを選択してください' },
     'model.auto': { zh: '自动', en: 'Auto', ja: '自動' },
     'model.autoHint': { zh: '按模型上下文上限', en: 'Follows the model context window', ja: 'モデルのコンテキスト上限に合わせる' },
     'model.preset128': { zh: '约 12.8 万 token', en: 'about 128K tokens', ja: '約 12.8 万トークン' },

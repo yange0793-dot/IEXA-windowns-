@@ -13,7 +13,7 @@ class ProviderFactory {
     static create(config) {
         const effectiveConfig = {
             ...config,
-            thinkingLevel: (0, ModelCapabilities_1.clampThinkingLevel)(config.thinkingLevel || 'off', config.type, config.model),
+            thinkingLevel: (0, ModelCapabilities_1.clampThinkingLevel)(config.thinkingLevel || 'off', config.type, config.model, config.reasoningLevels),
         };
         switch (config.type) {
             case 'anthropic':

@@ -81,7 +81,8 @@ test('missing formatter reports an actionable environment error and leaves the f
 });
 
 test('bundled Ruff has a pinned version, executable hash and retained upstream MIT license', { skip: !fs.existsSync(bundled) }, () => {
-  const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(bundled), 'manifest.json'), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(bundled),
+    process.platform === 'darwin' ? 'macos-manifest.json' : 'manifest.json'), 'utf8'));
   const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   assert.equal(manifest.version, BUNDLED_RUFF_VERSION);
   assert.equal(hash(bundled), manifest.executable.sha256);
