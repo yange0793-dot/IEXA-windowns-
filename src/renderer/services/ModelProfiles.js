@@ -343,6 +343,7 @@ function renderModelSelectorList() {
       list.appendChild(option);
     }
   }
+  if (menu.style.display === 'flex') globalThis.IexaComposerMenu?.reposition();
 }
 
 async function selectModelProfile(id) {
