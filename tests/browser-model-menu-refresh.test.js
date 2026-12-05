@@ -28,7 +28,7 @@ test('real browser: model refresh lives inside the dropdown and keeps it open', 
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        id: `menu-profile-${index}`, provider: 'custom', model: `fixture-model-${index}`,
+        id: `menu-profile-${index}`, providerName: 'Fixture', provider: 'custom', model: `fixture-model-${index}`,
         apiKey: 'FIXTURE-KEY', baseURL: 'http://127.0.0.1:9/v1', contextWindow: 128000, maxOutputTokens: 512,
       }),
     });
@@ -91,6 +91,9 @@ test('real browser: model refresh lives inside the dropdown and keeps it open', 
 
   await evaluate("document.getElementById('modelSelector').click(); true");
   await wait("document.getElementById('modelSelectorMenu').style.display === 'flex'");
+  assert.equal(await evaluate("document.querySelectorAll('#modelSelectorList .model-selector-provider').length"), 1);
+  await evaluate("document.querySelector('#modelSelectorList .model-selector-provider').click(); true");
+  await wait("document.getElementById('modelSelectorMenu').dataset.level === 'models'");
 
   const layout = await evaluate(`(() => {
     const menu = document.getElementById('modelSelectorMenu');

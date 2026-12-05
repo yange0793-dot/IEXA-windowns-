@@ -338,7 +338,13 @@
                   <span class="model-selector-chevron" aria-hidden="true"></span>
                 </button>
                 <div class="model-selector-menu" id="modelSelectorMenu" role="dialog" aria-label="选择模型" data-i18n-aria="tip.selectModel" style="display:none;">
-                  <div class="model-selector-list" id="modelSelectorList" role="listbox" aria-label="模型列表" data-i18n-aria="tip.modelList"></div>
+                  <div class="model-selector-header">
+                    <button type="button" id="modelSelectorBack" class="model-selector-back" title="返回渠道" aria-label="返回渠道" data-i18n-title="model.backToProviders" data-i18n-aria="model.backToProviders" hidden>
+                      <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-chevron-right"/></svg>
+                    </button>
+                    <span id="modelSelectorHeading" class="model-selector-heading" data-i18n="model.providers">渠道</span>
+                  </div>
+                  <div class="model-selector-list" id="modelSelectorList" role="menu" aria-labelledby="modelSelectorHeading"></div>
                   <div class="model-selector-footer">
                     <button type="button" class="model-selector-refresh" id="modelSelectorRefresh" title="重新拉取模型列表" data-i18n-title="tip.refreshModels">
                       <svg class="ui-icon" aria-hidden="true"><use href="#ui-refresh"/></svg>

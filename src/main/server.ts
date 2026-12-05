@@ -406,6 +406,8 @@ interface ModelProfile {
   userAgent?: string;
   id: string;
   name: string;
+  /** Display channel name, independent of the API provider implementation. */
+  providerName?: string;
   provider: string;
   model: string;
   apiKey: string;
@@ -4674,6 +4676,7 @@ ${recentMemories}
             if (profile.tokenPrice === undefined) profile.tokenPrice = s.profiles[idx].tokenPrice;
             if (profile.reasoningLevels === undefined) profile.reasoningLevels = s.profiles[idx].reasoningLevels;
             if (profile.fastModeDefault === undefined) profile.fastModeDefault = s.profiles[idx].fastModeDefault;
+            if (profile.providerName === undefined) profile.providerName = s.profiles[idx].providerName;
             s.profiles[idx] = profile;
           }
           else s.profiles.push(profile);
@@ -4684,6 +4687,7 @@ ${recentMemories}
             ? [...new Set(profile.reasoningLevels.filter(level => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(level)))]
             : undefined;
           profile.fastModeDefault = profile.fastModeDefault === true && profileSupportsFastMode(profile);
+          profile.providerName = typeof profile.providerName === 'string' ? profile.providerName.trim().slice(0, 128) || undefined : undefined;
           if (!s.activeProfileId) s.activeProfileId = profile.id;
           const incomingRates = profile.tokenPrice as Partial<TokenPrice> | null | undefined;
           if (incomingRates && typeof incomingRates === 'object') {

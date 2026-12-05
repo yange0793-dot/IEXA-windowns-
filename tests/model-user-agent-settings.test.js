@@ -79,3 +79,11 @@ test('server normalizes native Anthropic interface independently of saved OpenAI
  result=await api('/api/profiles',{...p,provider:'openai',model:'fixture-model',apiMode:'responses',apiKey:''});
  assert.equal(result.status,200);assert.equal(result.body.profile.apiMode,'responses');
 });
+test('channel display name is independent of the API provider and survives older editors', async () => {
+ const p={...profile(),id:'channel-fixture',provider:'openai',providerName:'  Omniai  ',model:'gpt-6.1-sol'};
+ let result=await api('/api/profiles',p);assert.equal(result.status,200);assert.equal(result.body.profile.providerName,'Omniai');
+ const {providerName,...legacy}=p;
+ result=await api('/api/profiles',{...legacy,apiKey:'',name:'Edited profile'});assert.equal(result.status,200);
+ const saved=(await api('/api/profiles')).body.profiles.find(item=>item.id===p.id);
+ assert.equal(saved.providerName,'Omniai');assert.equal(saved.provider,'openai');
+});

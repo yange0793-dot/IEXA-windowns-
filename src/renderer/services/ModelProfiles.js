@@ -41,6 +41,7 @@ async function fetchProfiles() {
 
 // ---- Thinking Level (iOS-style capsule) ----
 let modelSelectorProfiles = [];
+let modelSelectorProvider = '';
 
 function normalizeThinkingLevel(v) {
   const id = String(v || '').toLowerCase();
@@ -257,10 +258,91 @@ function setModelMenuOpen(open) {
   const btn = document.getElementById('modelSelector');
   const menu = document.getElementById('modelSelectorMenu');
   if (!btn || !menu) return;
+  if (open) {
+    modelSelectorProvider = '';
+    renderModelSelectorList();
+  }
   menu.style.display = open ? 'flex' : 'none';
   btn.classList.toggle('is-open', open);
   btn.setAttribute('aria-expanded', String(open));
-  if (open) globalThis.IexaComposerMenu?.open('modelSelectorMenu', 'modelSelector');
+  if (open) {
+    globalThis.IexaComposerMenu?.open('modelSelectorMenu', 'modelSelector');
+    focusModelSelectorOption();
+  }
+}
+
+function modelSelectorGroups() {
+  const groups = new Map();
+  for (const profile of modelSelectorProfiles) {
+    const name = profile.providerName || profile.provider;
+    const key = String(name).toLowerCase();
+    if (!groups.has(key)) groups.set(key, { key, name, profiles: [] });
+    groups.get(key).profiles.push(profile);
+  }
+  return [...groups.values()];
+}
+
+function focusModelSelectorOption() {
+  const list = document.getElementById('modelSelectorList');
+  (list?.querySelector('.is-active') || list?.querySelector('button'))?.focus({ preventScroll: true });
+}
+
+function showModelSelectorProviders() {
+  const previous = modelSelectorProvider;
+  modelSelectorProvider = '';
+  renderModelSelectorList();
+  const options = document.querySelectorAll('#modelSelectorList button');
+  ([...options].find(option => option.dataset.provider === previous) || options[0])?.focus({ preventScroll: true });
+}
+
+function renderModelSelectorList() {
+  const menu = document.getElementById('modelSelectorMenu');
+  const list = document.getElementById('modelSelectorList');
+  const heading = document.getElementById('modelSelectorHeading');
+  const back = document.getElementById('modelSelectorBack');
+  if (!menu || !list || !heading || !back) return;
+  const groups = modelSelectorGroups();
+  const group = groups.find(item => item.key === modelSelectorProvider);
+  if (!group) modelSelectorProvider = '';
+  const active = activeSessionProfile();
+  menu.dataset.level = group ? 'models' : 'providers';
+  heading.textContent = group ? group.name : IexaI18n.t('model.providers');
+  heading.removeAttribute('data-i18n');
+  back.hidden = !group;
+  list.setAttribute('role', group ? 'listbox' : 'menu');
+  list.replaceChildren();
+  if (group) {
+    for (const profile of group.profiles) {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.className = 'model-selector-option' + (profile.id === active?.id ? ' is-active' : '');
+      option.dataset.id = profile.id;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(profile.id === active?.id));
+      option.title = profile.model;
+      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(profile.model)}</span></span><span class="model-selector-option-check" aria-hidden="true"></span>`;
+      option.addEventListener('click', () => selectModelProfile(profile.id));
+      list.appendChild(option);
+    }
+  } else {
+    for (const provider of groups) {
+      const option = document.createElement('button');
+      const selected = provider.profiles.some(profile => profile.id === active?.id);
+      option.type = 'button';
+      option.className = 'model-selector-option model-selector-provider' + (selected ? ' is-active' : '');
+      option.dataset.provider = provider.key;
+      option.setAttribute('role', 'menuitem');
+      if (selected) option.setAttribute('aria-current', 'true');
+      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(provider.name)}</span></span><span class="model-selector-count">${escapeHtml(IexaI18n.t('model.modelCount', { count: provider.profiles.length }))}</span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-chevron-right"/></svg>`;
+      option.addEventListener('click', event => {
+        event.stopPropagation();
+        modelSelectorProvider = provider.key;
+        renderModelSelectorList();
+        focusModelSelectorOption();
+      });
+      list.appendChild(option);
+    }
+  }
 }
 
 async function selectModelProfile(id) {
@@ -320,21 +402,11 @@ async function refreshModelSelector() {
   const routeName = active.provider === 'anthropic' ? 'Messages' : active.apiMode === 'responses' ? 'Responses' : 'Chat';
   hint.textContent = IexaI18n.t('model.sessionMeta', { provider: active.provider, model: active.model, route: routeName });
   syncFastModeUI();
-  applyThinkingLevelUI(currentThinkingLevel);
+  applyThinkingLevelUI(data.thinkingLevel || currentThinkingLevel);
   document.dispatchEvent(new Event('token-calculator-profile-change'));
   document.dispatchEvent(new CustomEvent('iexa:active-profile', { detail: { id: active.id, provider: active.provider } }));
 
-  modelSelectorProfiles.forEach((p) => {
-    const option = document.createElement('button');
-    option.type = 'button';
-    option.className = 'model-selector-option' + (p.id === active.id ? ' is-active' : '');
-    option.dataset.id = p.id;
-    option.setAttribute('role', 'option');
-    option.setAttribute('aria-selected', String(p.id === active.id));
-    option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(p.name || (p.provider + '/' + p.model))}</span><span class="model-selector-option-desc">${escapeHtml(p.provider + ' · ' + p.model)}</span></span><span class="model-selector-option-check" aria-hidden="true"></span>`;
-    option.addEventListener('click', () => selectModelProfile(p.id));
-    list.appendChild(option);
-  });
+  renderModelSelectorList();
 }
 
 function initModelSelectorControl() {
@@ -342,6 +414,24 @@ function initModelSelectorControl() {
   const wrap = document.getElementById('modelSelectorWrap');
   if (!btn || !wrap) return;
   btn.addEventListener('click', () => setModelMenuOpen(btn.getAttribute('aria-expanded') !== 'true'));
+  document.getElementById('modelSelectorBack')?.addEventListener('click', showModelSelectorProviders);
+  document.getElementById('modelSelectorMenu')?.addEventListener('keydown', event => {
+    if ((event.key === 'ArrowLeft' || event.key === 'Escape') && modelSelectorProvider) {
+      event.preventDefault(); event.stopPropagation();
+      showModelSelectorProviders();
+      return;
+    }
+    const options = [...document.querySelectorAll('#modelSelectorList button')];
+    const index = options.indexOf(document.activeElement);
+    if (event.key === 'ArrowRight' && document.activeElement?.dataset.provider) {
+      event.preventDefault(); document.activeElement.click(); return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || !options.length) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
+      : (index + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+    options[next].focus({ preventScroll: true });
+  });
   // The refresh action lives inside the dropdown so the bar keeps one control
   // per concern. The footer sits outside the scrolling list, so a rebuild of
   // the options cannot detach the button the user just pressed.
@@ -360,7 +450,10 @@ function initModelSelectorControl() {
     if (!wrap.contains(e.target)) setModelMenuOpen(false);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') setModelMenuOpen(false);
+    if (e.key === 'Escape' && btn.getAttribute('aria-expanded') === 'true') {
+      setModelMenuOpen(false);
+      btn.focus({ preventScroll: true });
+    }
   });
 }
 
