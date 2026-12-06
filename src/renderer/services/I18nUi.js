@@ -486,6 +486,7 @@
     'tool.ask_user': { zh: '向用户提问', en: 'Ask the user', ja: 'ユーザーに質問' },
     'tool.shell_execute': { zh: '执行命令', en: 'Run a command', ja: 'コマンドを実行' },
     'tool.file_read': { zh: '读取文件', en: 'Read file', ja: 'ファイルを読む' },
+    'tool.file_stat': { zh: '检查文件', en: 'Check file', ja: 'ファイルを確認' },
     'tool.file_write': { zh: '写入文件', en: 'Write file', ja: 'ファイルを書く' },
     'tool.file_edit': { zh: '编辑文件', en: 'Edit file', ja: 'ファイルを編集' },
     'tool.grep': { zh: '搜索代码', en: 'Search code', ja: 'コードを検索' },

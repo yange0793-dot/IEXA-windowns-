@@ -27,7 +27,7 @@ import { ProviderFactory } from './providers/ProviderFactory';
 import { makeAgentTools } from './tools/ToolDefinitions';
 import { appSettingsToolDefinition } from './tools/AppSettingsTool';
 import { XIAONAN_MEMORY_TOOLS } from './xiaonan/MemoryTools';
-import { AgentLoopCallbacks, LLMUsage, ProviderConfig, ProviderType } from './providers/types';
+import { AgentLoopCallbacks, AgentToolDefinition, LLMUsage, ProviderConfig, ProviderType } from './providers/types';
 import { setConfigFile, loadConfig, saveConfig, testConnection, syncAll, listSyncConflicts, previewSyncConflict, resolveSyncConflict, WebDAVConfig } from './webdav-sync';
 import {
   MAX_TITLE_ATTEMPTS,
@@ -291,7 +291,7 @@ function saveAppearance(value: unknown): AppearanceSettings {
   return appearance;
 }
 
-interface McpAgentBinding { name: string; serverId: string; toolName: string; description: string; }
+interface McpAgentBinding { name: string; serverId: string; toolName: string; description: string; inputSchema: Record<string, unknown>; }
 
 function activeMcpAgentBindings(): McpAgentBinding[] {
   return mcpManager.list().filter((server) => server.status === 'connected').flatMap((server) => server.tools.map((tool) => {
@@ -302,6 +302,7 @@ function activeMcpAgentBindings(): McpAgentBinding[] {
       serverId: server.id,
       toolName: tool.name,
       description: `MCP ${server.name} · ${tool.description || tool.name}`,
+      inputSchema: tool.inputSchema || { type: 'object', properties: {} },
     };
   }));
 }
@@ -1652,13 +1653,16 @@ const JOB_OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
 const JOB_OUTPUT_MAX_CHARS = 2_000_000;
 let jobOutputBytes = 0;
 function rememberJobOutput(toolId: string, sessionId: string, toolName: string, output: string, success: boolean): void {
+  const job = [...loadJobs()].reverse().find(item => item.sessionId === sessionId && item.toolId === toolId);
+  if (!job) return;
+  const key = JSON.stringify([sessionId, job.id]);
   const text = String(output || '');
   const capped = text.length > JOB_OUTPUT_MAX_CHARS
     ? `${text.slice(0, 1_200_000)}\n\n[... 输出过长，已截断 ... ]\n\n${text.slice(-600_000)}`
     : text;
-  const previous = jobOutputs.get(toolId);
-  if (previous) { jobOutputBytes -= Buffer.byteLength(previous.output); jobOutputs.delete(toolId); }
-  jobOutputs.set(toolId, { sessionId, toolName, output: capped, success, createdAt: Date.now() });
+  const previous = jobOutputs.get(key);
+  if (previous) { jobOutputBytes -= Buffer.byteLength(previous.output); jobOutputs.delete(key); }
+  jobOutputs.set(key, { sessionId, toolName, output: capped, success, createdAt: Date.now() });
   jobOutputBytes += Buffer.byteLength(capped);
   while ((jobOutputs.size > JOB_OUTPUT_MAX_ENTRIES || jobOutputBytes > JOB_OUTPUT_MAX_BYTES) && jobOutputs.size > 1) {
     const oldest = jobOutputs.keys().next().value as string;
@@ -1682,9 +1686,11 @@ const jobBridge: JobBridge = {
     return jobs.slice(-Math.min(Math.max(1, limit), 50)).reverse().map(jobSummary);
   },
   output(sessionId, jobId) {
-    const job = loadJobs().find(item => item.sessionId === sessionId && (item.id === jobId || item.toolId === jobId));
+    const jobs = loadJobs().filter(item => item.sessionId === sessionId);
+    const job = jobs.find(item => item.id === jobId) || [...jobs].reverse().find(item => item.toolId === jobId);
     if (!job) return null;
-    const record = job.toolId ? jobOutputs.get(job.toolId) : undefined;
+    const stored = jobOutputs.get(JSON.stringify([sessionId, job.id]));
+    const record = stored?.sessionId === sessionId ? stored : undefined;
     return { job: jobSummary(job), output: record?.output || '', recorded: !!record };
   },
 };
@@ -4074,16 +4080,14 @@ ${recentMemories}
         for (const binding of mcpBindings) {
           agent.registerDynamicTool({
             name: binding.name,
-            description: `${binding.description}。arguments_json 必须是传给该 MCP 工具的 JSON 对象字符串。`,
-            parameters: { arguments_json: { type: 'string', description: 'JSON object arguments for this MCP tool.' } },
-            required: ['arguments_json'],
-            propertyOrdering: ['arguments_json'],
+            description: binding.description,
+            inputSchema: binding.inputSchema,
+            parameters: (binding.inputSchema.properties || {}) as AgentToolDefinition['parameters'],
+            required: Array.isArray(binding.inputSchema.required) ? binding.inputSchema.required as string[] : [],
+            propertyOrdering: Object.keys((binding.inputSchema.properties || {}) as object),
           }, async (args, context) => {
             try {
-              const raw = String(args.arguments_json || '{}');
-              const parsed = JSON.parse(raw);
-              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('arguments_json 必须是 JSON 对象。');
-              const result = await mcpManager.callTool(binding.serverId, binding.toolName, parsed as Record<string, unknown>, context.signal);
+              const result = await mcpManager.callTool(binding.serverId, binding.toolName, args, context.signal);
               return normalizeMcpToolResult(result);
             } catch (error) {
               return { output: `MCP 工具调用失败：${(error as Error).message}`, success: false };

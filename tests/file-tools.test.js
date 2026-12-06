@@ -29,7 +29,8 @@ test('file_read strips BOM, preserves Unicode characters, and reports every kind
   assert.equal(body(emoji.output), '😀');
   assert.doesNotMatch(emoji.output, /�/);
   assert.match(emoji.output, /\[Paged: stopped mid-line at line 1/);
-  assert.match(emoji.output, /offset=1/);
+  assert.match(emoji.output, /a line offset cannot resume within it/);
+  assert.doesNotMatch(emoji.output, /Continue with offset=1/);
 
   fs.writeFileSync(path.join(root, 'lines.txt'), 'one\ntwo\nthree');
   const page = await tools.readFile('lines.txt', root, { lines: 1 });
@@ -49,6 +50,21 @@ test('file_read strips BOM, preserves Unicode characters, and reports every kind
   const charPage = await tools.readFile('lines.txt', root, { maxLength: 3 });
   assert.equal(body(charPage.output), 'one');
   assert.match(charPage.output, /3-char limit\). Continue with offset=2\./);
+});
+
+test('file_read never recommends repeating a truncated long line and can continue to later lines', async (t) => {
+  const { root, tools } = fixture(t);
+  fs.writeFileSync(path.join(root, 'long.txt'), 'A'.repeat(130000) + 'END\nnext line');
+  const first = await tools.readFile('long.txt', root, { maxLength: 200000 });
+  assert.equal(body(first.output).length, 120000);
+  assert.match(first.output, /Remaining text on this line is omitted/);
+  assert.match(first.output, /Continue with offset=2 to read later lines/);
+  assert.doesNotMatch(first.output, /Continue with offset=1/);
+  const next = await tools.readFile('long.txt', root, { offset: 2 });
+  assert.equal(body(next.output), 'next line');
+  fs.writeFileSync(path.join(root, 'single.txt'), 'A'.repeat(130000));
+  const single = await tools.readFile('single.txt', root, { maxLength: 120000 });
+  assert.doesNotMatch(single.output, /Continue with offset=/);
 });
 
 test('file_edit accepts displayed LF text for CRLF files and preserves file line endings', async (t) => {

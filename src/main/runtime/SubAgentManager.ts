@@ -6,6 +6,7 @@ import { TranscriptRecorder } from '../session/TranscriptRecorder';
 import { PermissionMode } from '../security/PermissionManager';
 import { ToolExecutionStatus } from './ToolLifecycle';
 import { ToolDefinition } from './ToolRegistry';
+import type { JobBridge } from './ToolRuntime';
 
 type Status = 'idle' | 'queued' | 'running' | 'awaiting_approval' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'closed';
 export interface ChildMessage { role: string; content: string; thinking?: string; toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown>; executionStatus?: ToolExecutionStatus; result?: { output: string; success: boolean; executionStatus?: ToolExecutionStatus } }>; transcript?: ReturnType<TranscriptRecorder['snapshot']>; }
@@ -85,6 +86,30 @@ export class SubAgentManager {
   }
   list(): SubAgentSummary[] { return [...this.entries.values()].map(entry => SubAgentManager.summary(entry.record)); }
   detail(id: string): SubAgentRecord { return copy(this.require(id).record); }
+  jobBridge(owner: string): JobBridge {
+    const entries = () => this.require(owner).record.messages.flatMap((message, messageIndex) =>
+      (message.toolCalls || []).map((call, callIndex) => ({
+        job: {
+          id: `${owner}:${messageIndex}:${callIndex}`, toolId: call.id, toolName: call.name,
+          title: String(call.args.tool_title || call.name),
+          createdAt: message.transcript?.items[0]?.timestamp || this.require(owner).record.createdAt,
+          status: call.result?.executionStatus || call.executionStatus || (call.result ? (call.result.success ? 'completed' : 'failed') : 'running'),
+          preview: String(call.result?.output || '').slice(0, 240), success: call.result?.success,
+        },
+        output: call.result?.output || '', recorded: !!call.result,
+      })));
+    return {
+      list: (sessionId, limit, tool) => sessionId !== owner ? [] : entries()
+        .filter(entry => !tool || entry.job.toolName.toLowerCase().includes(tool.toLowerCase()))
+        .slice(-limit).reverse().map(entry => entry.job),
+      output: (sessionId, id) => {
+        if (sessionId !== owner) return null;
+        const records = entries();
+        return records.find(entry => entry.job.id === id)
+          || records.reverse().find(entry => entry.job.toolId === id) || null;
+      },
+    };
+  }
   hasActiveWork(): boolean { return [...this.entries.values()].some(entry => !!entry.work); }
   private require(id: string): Entry { const entry = this.entries.get(id); if (!entry) throw new Error('Unknown sub-agent.'); return entry; }
   private owned(owner: string, id: string): Entry {

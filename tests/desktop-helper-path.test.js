@@ -30,6 +30,7 @@ function binary(root,text='packaged-helper'){
 function load(relative,directory,options={},overrides={}){
  const actual=path.join(repo,'dist','main',relative+'.js'),realRequire=createRequire(actual);
  const runtimeProcess=new Proxy(process,{get(target,key){
+  if(key==='platform')return 'win32';
   if(key==='resourcesPath')return options.resources;
   if(key==='execPath')return options.execPath || target.execPath;
   if(key==='cwd')return ()=>options.workspace;

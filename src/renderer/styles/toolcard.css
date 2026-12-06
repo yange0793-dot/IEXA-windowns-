@@ -38,6 +38,17 @@
 .tool-pane[hidden] { display: none; }
 .tool-pane > .tool-args,
 .tool-pane > .tool-result { margin: 0; }
+.tool-pane > .tool-error-summary,
+.tool-body > .tool-error-summary {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 
 .tool-agent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; }
 .tool-agent-actions[hidden] { display: none; }

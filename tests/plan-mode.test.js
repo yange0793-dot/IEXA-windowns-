@@ -46,6 +46,18 @@ test('plan mode denies mutating tools before any prompt', async (t) => {
   }
 });
 
+test('plan mode can query inventories and collect existing work while blocking mutations', async t => {
+  const permissions = manager(fixture(t));
+  for (const [name, args] of [
+    ['bot_list', {}], ['schedule_list', {}], ['wait_agent', { ids: ['existing'] }],
+    ['goal', { action: 'get' }], ['shell_session', { action: 'list' }], ['shell_session', { action: 'read', id: 'existing' }],
+  ]) await permissions.authorize({ sessionId: 's', tool: tool(name), args });
+  for (const [name, action] of [
+    ['goal', 'set'], ['goal', 'update'], ['goal', 'clear'],
+    ['shell_session', 'open'], ['shell_session', 'send'], ['shell_session', 'close'],
+  ]) await assert.rejects(permissions.authorize({ sessionId: 's', tool: tool(name), args: { action } }), /规划模式/);
+});
+
 test('plan mode allows read-only desktop actions but refuses input actions', async (t) => {
   const dir = fixture(t);
   const permissions = manager(dir);

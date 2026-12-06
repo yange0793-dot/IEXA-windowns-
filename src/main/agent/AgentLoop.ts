@@ -56,7 +56,12 @@ const MAX_REHYDRATED_HISTORY_TOKENS = 24000;
 const MAX_REHYDRATED_TEXT_CHARS = 6000;
 const MAX_REHYDRATED_TOOL_RESULTS_PER_TURN = 16;
 
-export function compactToolResultForContext(output: string, toolName?: string): string {
+export function compactToolResultForContext(output: string, toolName?: string, recoveryId?: string): string {
+  const recover = (text: string): string => recoveryId && text !== output
+    ? `${text}\n\n[Stored output: job_output job_id=${JSON.stringify(recoveryId)}. Copy this ID exactly; protocol IDs may differ.]` : text;
+  // job_output already applies the requested page. Re-compacting that page
+  // loses the middle of the very text the model asked to recover.
+  if (toolName === 'job_output') return output;
   if (toolName === 'desktop_control') {
     // Desktop selectors and observation tokens are capabilities, not generic log
     // lines. Do not cut arbitrary head/middle/tail fragments through them.
@@ -64,8 +69,8 @@ export function compactToolResultForContext(output: string, toolName?: string): 
     if (output.length <= max) return output;
     const note = '\n[Desktop observation truncated at a complete line; controls may be omitted. Re-observe with a narrower scope, never guess missing selectors.]';
     const end = output.lastIndexOf('\n', max - note.length);
-    if (end < 0) return '[Desktop output exceeds context limit; request compact observation instead of raw JSON. No partial selector was retained.]';
-    return output.slice(0, end) + note;
+    if (end < 0) return recover('[Desktop output exceeds context limit; request compact observation instead of raw JSON. No partial selector was retained.]');
+    return recover(output.slice(0, end) + note);
   }
   if (toolName === 'file_read') {
     // File reads arrive as line-oriented pages whose trailing [Paged] hint marks
@@ -75,7 +80,7 @@ export function compactToolResultForContext(output: string, toolName?: string): 
     if (output.length <= max) return output;
     const note = '\n[File read truncated for context at a line boundary; re-request the remainder with file_read offset/lines windows.]';
     const end = output.lastIndexOf('\n', Math.max(0, max - note.length));
-    return (end > 0 ? output.slice(0, end) : output.slice(0, Math.max(0, max - note.length))) + note;
+    return recover((end > 0 ? output.slice(0, end) : output.slice(0, Math.max(0, max - note.length))) + note);
   }
   if (output.length <= TOOL_RESULT_COMPACT_AT) return output;
   const marker = `[... tool output compacted: ${output.length.toLocaleString()} chars total ...]`;
@@ -91,7 +96,7 @@ export function compactToolResultForContext(output: string, toolName?: string): 
   const middle = middleAt >= 0
     ? output.slice(Math.max(0, middleAt - Math.floor(middleSize / 3)), Math.min(output.length, middleAt + middleSize))
     : output.slice(Math.max(0, Math.floor(output.length / 2) - Math.floor(middleSize / 2)), Math.floor(output.length / 2) + Math.floor(middleSize / 2));
-  return `${head}
+  return recover(`${head}
 
 ${marker}
 
@@ -99,7 +104,7 @@ ${middle}
 
 [... end compacted output ...]
 
-${tail}`.slice(0, MAX_TOOL_RESULT_CHARS);
+${tail}`.slice(0, MAX_TOOL_RESULT_CHARS));
 }
 
 /**
@@ -568,7 +573,7 @@ export class AgentLoop {
           // Replaying synthetic tool_use without that signature can be rejected;
           // retain the result as bounded history text instead of a live tool call.
           const summary = completedCalls.map(tc =>
-            `[Previously completed ${tc.name}: ${tc.result?.success === false ? 'failed' : 'ok'}] ${compactToolResultForContext(String(tc.result?.output || ''), tc.name)}`
+            `[Previously completed ${tc.name}: ${tc.result?.success === false ? 'failed' : 'ok'}] ${compactToolResultForContext(String(tc.result?.output || ''), tc.name, this.config.toolRuntime.registry?.has('job_output') ? tc.id : undefined)}`
           ).join('\n');
           hydrated.push({ role: 'assistant', parts: [{ type: 'text', text: clipHistoryText(summary, MAX_REHYDRATED_TEXT_CHARS) }] });
         } else {
@@ -582,7 +587,7 @@ export class AgentLoop {
                 type: 'toolResult' as const,
                 id: tc.id,
                 name: tc.name,
-                content: compactToolResultForContext(String(tc.result?.output || ''), tc.name),
+                content: compactToolResultForContext(String(tc.result?.output || ''), tc.name, this.config.toolRuntime.registry?.has('job_output') ? tc.id : undefined),
                 isError: tc.result?.success === false,
               })),
             });
@@ -986,7 +991,7 @@ export class AgentLoop {
               type: 'toolResult',
               id: tc.id,
               name: tc.name,
-              content: tc.name === 'project_instructions' ? result.output : compactToolResultForContext(result.output, tc.name),
+              content: tc.name === 'project_instructions' ? result.output : compactToolResultForContext(result.output, tc.name, this.config.toolRuntime.registry?.has('job_output') ? tc.id : undefined),
               isError: !result.success,
               imageData: result.imageData,
               imageMimeType: result.imageMimeType,

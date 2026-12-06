@@ -23,6 +23,7 @@ import { GoalStore } from '../agent/GoalStore';
 import { BotStore } from '../bots/BotStore';
 import { TaskScheduler } from '../tasks/Scheduler';
 import { BotTools, ScheduledTaskTools } from '../tools/WorkspaceTools';
+import { TinyFishClient } from '../tools/TinyFishClient';
 
 export interface JobSummary {
   id: string; toolId?: string; toolName?: string; title: string; status: string;
@@ -39,7 +40,7 @@ function notWired(name: string): ToolExecutionResult {
   return { output: `${name} 在此会话不可用：服务端未装配对应的存储。`, success: false, executionStatus: 'failed' };
 }
 
-const risk: Record<string, ToolDefinition['risk']> = { project_instructions: 'low', todo_write: 'low', ask_user: 'low', shell_execute: 'high', shell_session: 'high', job_list: 'low', job_output: 'low', goal: 'low', file_read: 'low', file_write: 'medium', file_edit: 'medium', grep: 'low', glob: 'low', browser_fetch: 'low', web_search: 'low', display_file: 'medium', memory_write: 'medium', memory_get: 'low', bot_list: 'low', bot_create: 'medium', bot_delete: 'high', schedule_list: 'low', schedule_create: 'medium', schedule_manage: 'high' };
+const risk: Record<string, ToolDefinition['risk']> = { project_instructions: 'low', todo_write: 'low', ask_user: 'low', shell_execute: 'high', shell_session: 'high', job_list: 'low', job_output: 'low', goal: 'low', file_stat: 'low', file_read: 'low', file_write: 'medium', file_edit: 'medium', grep: 'low', glob: 'low', browser_fetch: 'low', web_search: 'low', display_file: 'medium', memory_write: 'medium', memory_get: 'low', bot_list: 'low', bot_create: 'medium', bot_delete: 'high', schedule_list: 'low', schedule_create: 'medium', schedule_manage: 'high' };
 
 export class ToolRuntime {
   readonly registry = new ToolRegistry();
@@ -51,8 +52,9 @@ export class ToolRuntime {
   private readonly files = new FileTools(() => this.pathPolicy());
   private permissionMode: PermissionMode;
   private readonly memory: MemoryTools;
-  private readonly browser = new BrowserFetch();
-  private readonly webSearch = new WebSearch();
+  private readonly tinyfish = new TinyFishClient();
+  private readonly browser = new BrowserFetch(undefined, this.tinyfish);
+  private readonly webSearch = new WebSearch(undefined, this.tinyfish);
   private readonly search = new SearchTools();
   private readonly desktop: DesktopAgent;
   private readonly loopDetector = new LoopDetector();
@@ -143,7 +145,7 @@ export class ToolRuntime {
     try {
       if (context.signal.aborted) throw new Error('Tool cancelled before execution.');
       if (this.allowedTools && !this.allowedTools.has(name)) throw new Error(`Tool ${name} is not available for this client permission level.`);
-      this.loopDetector.record(name, args);
+      if (!this.loopDetector.observesResult(name, args)) this.loopDetector.record(name, args);
       const tool = this.registry.get(name)!;
       const authorizedTool: ToolDefinition = name === 'shell_execute'
         ? { ...tool, risk: this.commandPolicy.classify(String(args.command || '')) as ToolDefinition['risk'], requiresApproval: true }
@@ -170,6 +172,7 @@ export class ToolRuntime {
       if (context.signal.aborted) throw new Error('Tool cancelled before execution.');
       if (!blockedByHook) emit('running');
       result = blockedByHook || await this.scheduler.execute(tool, args, { ...context, onCancellation });
+      if (this.loopDetector.observesResult(name, args)) this.loopDetector.record(name, args, result);
       if (hookSpecs.length && !blockedByHook && !context.signal.aborted) {
         try {
           await awaitOrAbort(runHooks(hookSpecs, {
@@ -208,7 +211,7 @@ export class ToolRuntime {
       sessionId: context.sessionId, toolCallId: context.toolCallId, runId: this.lifecycle.runId,
       title: normalized.title, questions: normalized.questions, signal: context.signal,
     });
-    if (answers === null) return { output: '提问未完成：用户关闭了提问卡片或本轮已取消，没有收到回答。不要重复发起同一提问；如果仍需要答案，请简要说明原因，或改用普通文本询问。', success: false };
+    if (answers === null) return { output: '提问未完成：用户关闭了提问卡片或本轮已取消，没有收到回答。不要重复发起同一提问；如果仍需要答案，请简要说明原因，或改用普通文本询问。', success: false, cancelled: true, executionStatus: 'cancelled' };
     return { output: formatQuestionAnswers(normalized.title, normalized.questions, answers), success: true, summary: '用户已回答提问' };
   }
   beginRun(allowedTools?: Iterable<string>): void {
@@ -270,12 +273,13 @@ export class ToolRuntime {
         if (definition.name === 'job_list') return this.listJobs(args, context.sessionId);
         if (definition.name === 'job_output') return this.jobOutput(args, context.sessionId);
         if (definition.name === 'goal') return this.goal(args, context.sessionId);
+        if (definition.name === 'file_stat') return this.files.stat(String(args.path || ''), this.config.workspaceDir);
         const filePath = String(args.path || ''); const resolved = await this.sandbox.resolve(filePath, { ...this.pathPolicy(), workspaceDir: this.config.workspaceDir, allowMissing: definition.name === 'file_write' });
         if (definition.name === 'file_read') { const result = await this.files.readFile(resolved.path, this.config.workspaceDir, { offset: args.offset ? Number(args.offset) : undefined, lines: args.lines ? Number(args.lines) : undefined, maxLength: args.max_length ? Number(args.max_length) : undefined, direction: args.direction as 'head' | 'tail' | undefined }); if (result.success) onSkillRead?.(resolved.path); return result; }
-        if (definition.name === 'file_write') { const result = await this.files.writeFile(resolved.path, String(args.content || ''), this.config.workspaceDir, { append: args.append === true, createDirs: args.create_dirs === true }); if (result.success) onSkillWrite?.(resolved.path); return result; }
-        if (definition.name === 'file_edit') { const result = await this.files.editFile(resolved.path, String(args.old_string || ''), String(args.new_string || ''), this.config.workspaceDir, args.replace_all === true); if (result.success) onSkillWrite?.(resolved.path); return result; }
+        if (definition.name === 'file_write') { const result = await this.files.writeFile(resolved.path, String(args.content || ''), this.config.workspaceDir, { append: args.append === true, createDirs: args.create_dirs === true }, context.signal); if (result.success) onSkillWrite?.(resolved.path); return result; }
+        if (definition.name === 'file_edit') { const result = await this.files.editFile(resolved.path, String(args.old_string || ''), String(args.new_string || ''), this.config.workspaceDir, args.replace_all === true, context.signal); if (result.success) onSkillWrite?.(resolved.path); return result; }
         return buildMediaDisplayResult(resolved.path, this.config.workspaceDir, this.pathPolicy());
-      }, { risk: definition.name === 'desktop_control' ? 'medium' : risk[definition.name], parallelSafe: definition.name === 'project_instructions' || definition.name === 'file_read' || definition.name === 'memory_get' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'job_list' || definition.name === 'job_output', cancellable: definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'shell_execute' || definition.name === 'shell_session' || definition.name === 'desktop_control' || definition.name === 'ask_user' || definition.name === 'grep' || definition.name === 'glob', requiresApproval: definition.name === 'desktop_control' ? false : risk[definition.name] === 'high' });
+      }, { risk: definition.name === 'desktop_control' ? 'medium' : risk[definition.name], parallelSafe: definition.name === 'project_instructions' || definition.name === 'file_stat' || definition.name === 'file_read' || definition.name === 'memory_get' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'job_list' || definition.name === 'job_output', cancellable: definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'shell_execute' || definition.name === 'shell_session' || definition.name === 'desktop_control' || definition.name === 'ask_user' || definition.name === 'grep' || definition.name === 'glob', requiresApproval: definition.name === 'desktop_control' ? false : risk[definition.name] === 'high' });
     }
   }
 

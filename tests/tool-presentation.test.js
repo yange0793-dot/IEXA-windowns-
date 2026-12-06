@@ -59,7 +59,7 @@ const VARIANTS = ['search', 'read', 'bash', 'write', 'edit', 'others'];
 // and the ones registered dynamically (vision proxy, MCP, sub-agents).
 const REGISTERED = [
   'ask_user', 'browser_fetch', 'desktop_control', 'display_file', 'file_edit',
-  'file_read', 'file_write', 'glob', 'grep', 'memory_get', 'memory_write',
+  'file_stat', 'file_read', 'file_write', 'glob', 'grep', 'memory_get', 'memory_write',
   'project_instructions', 'shell_execute', 'todo_write', 'web_search',
   'shell_session', 'job_list', 'job_output', 'goal',
 ];

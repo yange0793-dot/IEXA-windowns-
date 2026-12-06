@@ -29,6 +29,27 @@ test('history failures, denied and missing results are not rendered as successfu
 test('legacy success booleans cannot override server cancellation',t=>{
  const {view,block,render}=fixture(t);view.apply(block,event(1,'cancelled'),render);view.applyResult(block,{success:true},render);assert.equal(block.dataset.status,'cancelled');
 });
+test('failed command cards surface the diagnostic while preserving the full raw output',t=>{
+ const {view,block,render}=fixture(t);
+ const pane=block.ownerDocument.createElement('div');pane.dataset.pane='output';
+ const raw=block.ownerDocument.createElement('pre');raw.className='tool-result';
+ const output='$ node <<SCRIPT\n'+('normal output\n'.repeat(300))+"TypeError: Cannot read properties of undefined (reading 'files')\n    at entry ([stdin]:1:385)\nNode.js v24.18.0";
+ raw.textContent=output;pane.append(raw);block.append(pane);
+ view.applyResult(block,{success:false,output},render);
+ assert.equal(pane.firstChild.className,'tool-error-summary');
+ assert.equal(pane.firstChild.textContent,"TypeError: Cannot read properties of undefined (reading 'files')");
+ assert.equal(raw.textContent,output);assert.equal(block.dataset.status,'error');
+ assert.equal(block.querySelector('.tool-status').title,pane.firstChild.textContent);
+});
+test('diagnostics are text-safe and cancelled questions do not show error banners',t=>{
+ const {view,block,render}=fixture(t);
+ const pane=block.ownerDocument.createElement('div');pane.dataset.pane='output';block.append(pane);
+ view.applyResult(block,{success:false,output:'Error: <img src=x onerror=alert(1)>'},render);
+ assert.equal(pane.querySelector('img'),null);assert.match(pane.textContent,/<img/);
+ delete block.dataset.executionStatus;
+ view.applyResult(block,{success:false,executionStatus:'cancelled',output:'question dismissed'},render);
+ assert.equal(block.dataset.status,'cancelled');assert.equal(pane.querySelector('.tool-error-summary'),null);
+});
 test('unknown or malformed events are ignored without touching DOM',t=>{
  const {view,block,render}=fixture(t);
  for(const e of [null,event(-1,'queued'),{...event(1,'queued'),version:2},event(1,'constructor'),{...event(1,'queued'),runId:1}])assert.equal(view.apply(block,e,render),false);

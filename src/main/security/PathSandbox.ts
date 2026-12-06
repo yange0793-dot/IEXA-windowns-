@@ -23,12 +23,13 @@ function validatePath(input: string, full: boolean): void {
   if (windows.startsWith('\\\\') || windows.startsWith('\\??\\') || windows.startsWith('\\Device\\')) {
     reject('PATH_NETWORK', 'UNC and device paths are restricted.');
   }
-  if (/^[a-z]:[^\\/]/i.test(input) || /^[a-z]:$/i.test(input)) reject('PATH_INVALID', 'Drive-relative path is ambiguous.');
-  const body = input.replace(/^[a-z]:[\\/]/i, '');
-  for (const component of body.split(/[\\/]/)) {
+  const isWindows = process.platform === 'win32';
+  if (isWindows && (/^[a-z]:[^\\/]/i.test(input) || /^[a-z]:$/i.test(input))) reject('PATH_INVALID', 'Drive-relative path is ambiguous.');
+  const body = isWindows ? input.replace(/^[a-z]:[\\/]/i, '') : input;
+  for (const component of body.split(isWindows ? /[\\/]/ : /\//)) {
     if (!full && /^\.iexa-/i.test(component)) reject('PATH_INTERNAL', 'Internal application paths are restricted.');
-    if (component.includes(':') || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(component) ||
-        (component !== '.' && component !== '..' && /[. ]$/.test(component))) {
+    if (isWindows && (component.includes(':') || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(component) ||
+        (component !== '.' && component !== '..' && /[. ]$/.test(component)))) {
       reject('PATH_INVALID', 'Alternate streams, device names and ambiguous path components are restricted.');
     }
   }

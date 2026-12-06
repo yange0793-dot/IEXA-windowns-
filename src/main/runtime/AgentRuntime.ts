@@ -51,6 +51,7 @@ export class AgentRuntime {
       factory: (record, manager) => {
         if (record.model !== config.provider.model) throw new Error('子代理原模型与当前模型不同；请切回原模型后继续，避免静默替换。');
         return new AgentRuntime({ ...config, sessionId: record.id, subAgentTree: manager, workspaceDir: record.workspaceDir,
+        jobBridge: manager.jobBridge(record.id),
         subAgentDir: undefined, permissionMode: this.permissionMode,
         permissionResolver: config.permissionResolver ? request => config.permissionResolver!({ ...request,
           sessionId: config.sessionId, toolCallId: `${record.id}:${request.toolCallId || ''}` }) : undefined,

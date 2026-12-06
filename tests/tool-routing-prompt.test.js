@@ -17,8 +17,15 @@ test('application tasks prefer direct commands and APIs, GUI remains a separate 
   const tools = makeAgentTools();
   const shell = tools.find(t => t.name === 'shell_execute');
   const desktop = tools.find(t => t.name === 'desktop_control');
-  assert.match(shell.description, /Prefer direct CLI, PowerShell and public APIs/);
-  assert.match(desktop.description, /Use this for actual GUI observation and input/);
+  if (process.platform === 'win32') {
+    assert.match(shell.description, /Prefer direct CLI, PowerShell and public APIs/);
+    assert.match(desktop.description, /Use this for actual GUI observation and input/);
+  } else {
+    assert.match(shell.description, /POSIX \/bin\/sh/);
+    assert.match(desktop.description, /loopback Chromium DevTools page/);
+    assert.deepEqual(shell.parameters.shell.enumValues, ['auto']);
+    assert.deepEqual(desktop.parameters.backend.enumValues, ['chromium-cdp']);
+  }
 });
 
 test('choice questions to the user route through the ask_user card', () => {

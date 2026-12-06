@@ -609,7 +609,7 @@ export class OpenAIProvider {
   private convertResponsesTools(tools: AgentToolDefinition[]): Record<string, unknown>[] {
     return tools.map((tool) => ({
       type: 'function', name: tool.name, description: tool.description,
-      parameters: { type: 'object', properties: Object.fromEntries(Object.entries(tool.parameters).map(([key, param]) => [key, toolParamSchema(param)])), required: tool.required },
+      parameters: tool.inputSchema || { type: 'object', properties: Object.fromEntries(Object.entries(tool.parameters).map(([key, param]) => [key, toolParamSchema(param, true)])), required: tool.required, additionalProperties: false },
     }));
   }
 
@@ -849,15 +849,16 @@ export class OpenAIProvider {
       function: {
         name: tool.name,
         description: tool.description,
-        parameters: {
+        parameters: tool.inputSchema || {
           type: 'object',
           properties: Object.fromEntries(
             Object.entries(tool.parameters).map(([key, param]) => [
               key,
-              toolParamSchema(param),
+              toolParamSchema(param, true),
             ])
           ),
           required: tool.required,
+          additionalProperties: false,
         },
       },
     }));

@@ -1,5 +1,6 @@
 import { ToolLifecycleEvent } from './ToolLifecycle';
 import { AgentToolDefinition, AgentToolParam, ToolExecutionResult } from '../providers/types';
+import { validateMcpArguments } from '../mcp/McpManager';
 
 export type ToolRisk = 'low' | 'medium' | 'high' | 'critical';
 export interface ToolExecutionContext { signal: AbortSignal; sessionId: string; toolCallId: string; workspaceDir: string; onToolState?: (event: ToolLifecycleEvent) => void; onCancellation?: (reason: 'cancelled' | 'timed_out') => void; }
@@ -138,6 +139,11 @@ export class ToolRegistry {
     const tool = this.get(name);
     if (!tool) throw new Error(`Unknown tool: ${name}. ${this.suggest(name)}`);
     if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object.');
+    if (tool.inputSchema) {
+      validateOpenValue(args, 'arguments', 0, { nodes: 0 });
+      validateMcpArguments(args, tool.inputSchema);
+      return [];
+    }
     // tool_title 只是给界面看的标签。模型漏了就补一个，不要让整次调用失败：
     // 记忆读写这类工具被 "Missing required argument: tool_title" 打死，丢的是
     // 真正要做的事，而缺的只是一个标题。

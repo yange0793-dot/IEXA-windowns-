@@ -10,6 +10,30 @@
   const terminal = new Set(['completed','failed','denied','cancelled','timed_out']);
   const desktopLabels = Object.freeze({ queued: '等待桌面控制权', observe: '观察窗口', resolve: '定位目标', action_start: '执行操作', action_end: '操作已返回', verify: '核对界面', completed: '本次操作结束', failed: '操作失败', takeover: '用户已接管 · 已停止输入', cancelled: '操作已取消' });
   const desktopEvents = new WeakMap();
+  function failureDetail(block, result, status) {
+    let detail = block.querySelector('.tool-error-summary');
+    const output = typeof result?.output === 'string' ? result.output : '';
+    if (!['failed', 'denied', 'timed_out'].includes(status) || !output.trim()) {
+      detail?.remove();
+      const badge = block.querySelector('.tool-status');
+      if (badge) badge.removeAttribute('title');
+      return;
+    }
+    const lines = output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const diagnostic = lines.find(line => /^(?:[A-Za-z]*(?:Error|Exception)(?::|$)|fatal:|Error:|error:|ENOENT\b|EACCES\b|错误[:：]|失败[:：]|没有找到任务|联网搜索失败|Error fetching URL)/.test(line))
+      || lines.at(-1) || '';
+    const text = Array.from(diagnostic).slice(0, 320).join('');
+    const badge = block.querySelector('.tool-status');
+    if (badge) badge.title = text;
+    const pane = block.querySelector('[data-pane="output"]') || block.querySelector('.tool-body');
+    if (!pane) return;
+    if (!detail) {
+      detail = block.ownerDocument.createElement('p');
+      detail.className = 'tool-error-summary';
+      pane.prepend(detail);
+    }
+    detail.textContent = text;
+  }
   function desktopMode(block, metadata) {
     if (!block?.ownerDocument) return;
     const control = metadata?.desktop?.control;
@@ -98,6 +122,7 @@
       : !result ? 'unknown' : result.cancelled ? 'cancelled' : result.timedOut ? 'timed_out'
       : result.success === true ? 'completed' : result.success === false ? 'failed' : 'unknown';
     present(block, status, render);
+    failureDetail(block, result, status);
     desktopMode(block, result?.metadata);
     desktopTrace(block, result?.metadata?.desktop?.events);
     const panel = block.querySelector?.('.desktop-control-trace');

@@ -17,6 +17,7 @@ import { MemoryRetriever } from '../memory/MemoryRetriever';
 import { PathSandbox, PathPolicy } from '../security/PathSandbox';
 import { NetworkPolicy } from '../security/NetworkPolicy';
 import { recordIDEFileChange } from '../ide/IDEReviewStore';
+import { TinyFishClient } from './TinyFishClient';
 
 export type ToolPathPolicy = Omit<PathPolicy, 'workspaceDir' | 'allowMissing'>;
 
@@ -240,23 +241,26 @@ export class FileTools {
   private static readonly DEFAULT_READ_CHARS = 15_000;
   private static readonly MAX_READ_CHARS = 120_000;
   private static readonly MAX_READ_LINES = 100_000;
-  private withWriteLock<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
-    return withFileLocks([filePath], operation);
+  private withWriteLock<T>(filePath: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return withFileLocks([filePath], operation, signal);
   }
 
-  private async atomicWriteBytes(filePath: string, content: Buffer, workspaceDir: string): Promise<void> {
+  private async atomicWriteBytes(filePath: string, content: Buffer, workspaceDir: string, signal?: AbortSignal): Promise<void> {
     const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
     let created = false;
     try {
+      signal?.throwIfAborted();
       let mode: number | undefined;
       try { mode = (await fs.stat(filePath)).mode; } catch (error: unknown) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
       this.resolvePath(filePath, workspaceDir, true);
       this.resolvePath(tempPath, workspaceDir, true);
+      signal?.throwIfAborted();
       handle = await fs.open(tempPath, 'wx');
       created = true;
+      signal?.throwIfAborted();
       await handle.writeFile(content);
       if (mode !== undefined) await handle.chmod(mode);
       await handle.sync();
@@ -264,6 +268,7 @@ export class FileTools {
       handle = undefined;
       this.resolvePath(filePath, workspaceDir, true);
       this.resolvePath(tempPath, workspaceDir);
+      signal?.throwIfAborted();
       await fs.rename(tempPath, filePath);
     } finally {
       if (handle) await handle.close().catch(() => {});
@@ -272,15 +277,30 @@ export class FileTools {
       }
     }
   }
-  private async atomicWriteText(filePath: string, content: string, workspaceDir: string, format: TextFormat = UTF8_FORMAT): Promise<Buffer> {
+  private async atomicWriteText(filePath: string, content: string, workspaceDir: string, format: TextFormat = UTF8_FORMAT, signal?: AbortSignal): Promise<Buffer> {
     const bytes = encodeText(content, format);
-    await this.atomicWriteBytes(filePath, bytes, workspaceDir);
+    await this.atomicWriteBytes(filePath, bytes, workspaceDir, signal);
     return bytes;
   }
 
   private resolvePath(filePath: string, workspaceDir: string, allowMissing = false): string {
     const policy = typeof this.pathPolicy === 'function' ? this.pathPolicy() : this.pathPolicy;
     return new PathSandbox().resolveSync(filePath, { ...policy, workspaceDir, allowMissing }).path;
+  }
+
+  async stat(filePath: string, workspaceDir: string): Promise<ToolExecutionResult> {
+    try {
+      const resolved = this.resolvePath(filePath, workspaceDir, true);
+      let info;
+      try { info = await fs.stat(resolved); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return { output: JSON.stringify({ path: resolved, exists: false }), success: true };
+      }
+      return { output: JSON.stringify({ path: resolved, exists: true,
+        type: info.isFile() ? 'file' : info.isDirectory() ? 'directory' : 'other',
+        size: info.size, modified: info.mtime.toISOString() }), success: true };
+    } catch (error) { return { output: (error as Error).message, success: false }; }
   }
 
   async readFile(
@@ -371,7 +391,8 @@ export class FileTools {
           ? '\n\n[Paged: file is empty.]'
           : `\n\n[Paged: offset ${startLine} is beyond the end of file (${totalLines} lines).]`;
       } else if (cutLine > 0) {
-        trailer = `\n\n[Paged: stopped mid-line at line ${cutLine} (${maxLen}-char limit). Continue with offset=${cutLine}.]`;
+        const next = cutLine < totalLines ? ` Continue with offset=${cutLine + 1} to read later lines.` : '';
+        trailer = `\n\n[Paged: stopped mid-line at line ${cutLine} (${maxLen}-char limit). Remaining text on this line is omitted; a line offset cannot resume within it.${next}]`;
       } else if (tailMode && omittedByCharLimit) {
         trailer = `\n\n[Paged: showing the last ${maxLen} chars of ${totalLines} lines.]`;
       } else if (tailMode && omittedByLineLimit) {
@@ -394,16 +415,20 @@ export class FileTools {
     filePath: string,
     content: string,
     workspaceDir: string,
-    options: { append?: boolean; createDirs?: boolean } = {}
+    options: { append?: boolean; createDirs?: boolean } = {},
+    signal?: AbortSignal
   ): Promise<ToolExecutionResult> {
     try {
+      signal?.throwIfAborted();
       const resolvedPath = this.resolvePath(filePath, workspaceDir, true);
       return await this.withWriteLock(resolvedPath, async () => {
+        signal?.throwIfAborted();
         this.resolvePath(resolvedPath, workspaceDir, true);
         if (options.createDirs) {
           await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
         }
 
+        signal?.throwIfAborted();
         this.resolvePath(resolvedPath, workspaceDir, true);
         let before = '';
         let beforeBytes = Buffer.alloc(0);
@@ -419,19 +444,21 @@ export class FileTools {
           exists = false;
         }
         const decoded = exists ? decodeText(beforeBytes) : undefined;
+        signal?.throwIfAborted();
         if (exists && !decoded) return { output: `Error: refusing to overwrite binary file: ${filePath}`, success: false };
         before = decoded?.text || '';
         const nextContent = options.append && exists ? before + content : content;
         const format = decoded?.format || UTF8_FORMAT;
-        const afterBytes = await this.atomicWriteText(resolvedPath, nextContent, workspaceDir, format);
+        const afterBytes = await this.atomicWriteText(resolvedPath, nextContent, workspaceDir, format, signal);
         const stat = await fs.stat(resolvedPath);
         return {
           output: `File ${options.append ? 'appended' : 'written'}: ${filePath}\nSize: ${stat.size} bytes`,
           success: true,
           fileChange: changeSummary(filePath, before, nextContent, resolvedPath, beforeBytes, exists, afterBytes),
         };
-      });
+      }, signal);
     } catch (err: unknown) {
+      if (signal?.aborted) return { output: 'File write cancelled.', success: false, cancelled: true, executionStatus: 'cancelled' };
       const error = err as NodeJS.ErrnoException;
       if (error.code === 'ENOENT') {
         return {
@@ -448,16 +475,20 @@ export class FileTools {
     oldString: string,
     newString: string,
     workspaceDir: string,
-    replaceAll: boolean = false
+    replaceAll: boolean = false,
+    signal?: AbortSignal
   ): Promise<ToolExecutionResult> {
     try {
+      signal?.throwIfAborted();
       const resolvedPath = this.resolvePath(filePath, workspaceDir);
       if (!oldString) {
         return { output: `Error: old_string must not be empty: ${filePath}`, success: false };
       }
       return await this.withWriteLock(resolvedPath, async () => {
+        signal?.throwIfAborted();
         this.resolvePath(resolvedPath, workspaceDir);
         const beforeBytes = await fs.readFile(resolvedPath);
+        signal?.throwIfAborted();
         const decoded = decodeText(beforeBytes);
         if (!decoded) return { output: `Error: file appears to be binary: ${filePath}`, success: false };
         const content = decoded.text;
@@ -474,7 +505,7 @@ export class FileTools {
           };
         }
         const newContent = content.split(exactOldString).join(exactNewString);
-        const afterBytes = await this.atomicWriteText(resolvedPath, newContent, workspaceDir, decoded.format);
+        const afterBytes = await this.atomicWriteText(resolvedPath, newContent, workspaceDir, decoded.format, signal);
         const count = content.split(exactOldString).length - 1;
         return {
           output: `File edited: ${filePath}\nReplaced ${count} occurrence(s)`,
@@ -497,15 +528,16 @@ export class FileTools {
           };
         }
         const newContent = content.substring(0, firstIndex) + exactNewString + content.substring(firstIndex + exactOldString.length);
-        const afterBytes = await this.atomicWriteText(resolvedPath, newContent, workspaceDir, decoded.format);
+        const afterBytes = await this.atomicWriteText(resolvedPath, newContent, workspaceDir, decoded.format, signal);
         return {
           output: `File edited: ${filePath}\n1 occurrence replaced`,
           success: true,
           fileChange: changeSummary(filePath, content, newContent, resolvedPath, beforeBytes, true, afterBytes),
         };
       }
-      });
+      }, signal);
     } catch (err: unknown) {
+      if (signal?.aborted) return { output: 'File edit cancelled.', success: false, cancelled: true, executionStatus: 'cancelled' };
       const error = err as NodeJS.ErrnoException;
       if (error.code === 'ENOENT') {
         return { output: `Error: file not found: ${filePath}`, success: false };
@@ -633,11 +665,30 @@ export class MemoryTools {
 // =============================================================================
 
 export class WebSearch {
-  constructor(private readonly network = new NetworkPolicy()) {}
+  constructor(private readonly network = new NetworkPolicy(), private readonly tinyfish?: TinyFishClient) {}
   async search(query: string, limit = 8, recencyDays?: number, signal?: AbortSignal): Promise<ToolExecutionResult> {
     const q = String(query || '').trim();
     if (q.length < 2) return { output: '搜索词至少需要 2 个字符。', success: false };
     limit = Math.min(12, Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 8));
+    try {
+      if (this.tinyfish?.isConfigured()) {
+        const response = await this.tinyfish.search(q, recencyDays, signal);
+        const results = response.results.slice(0, limit).map(item => ({
+          title: item.title,
+          url: item.url,
+          domain: new URL(item.url).hostname,
+          snippet: item.snippet || '',
+        }));
+        const output = results.map((item, i) => `${i + 1}. ${item.title}\nURL: ${item.url}\n来源: ${item.domain}\n摘要: ${item.snippet}`).join('\n\n');
+        return {
+          output: `搜索词：${q}\n搜索服务：TinyFish\n\n${output || '未找到匹配的公开网页。'}`,
+          success: true,
+          metadata: { query: q, provider: 'tinyfish', results, totalResults: response.total_results ?? response.results.length },
+        };
+      }
+    } catch (error) {
+      return { output: `TinyFish 搜索失败：${(error as Error).message}`, success: false, error: 'TINYFISH_SEARCH_FAILED', metadata: { query: q, provider: 'tinyfish' } };
+    }
     const suffix = Number.isSafeInteger(recencyDays) && recencyDays! > 0 ? `&filters=ex1%3a%22ez${Math.min(3650, recencyDays!)}%22` : '';
     const providers = [
       `https://www.google.com/search?q=${encodeURIComponent(q)}&num=${limit}`,
@@ -688,9 +739,23 @@ export class WebSearch {
 // =============================================================================
 
 export class BrowserFetch {
-  constructor(private readonly network = new NetworkPolicy()) {}
+  constructor(private readonly network = new NetworkPolicy(), private readonly tinyfish?: TinyFishClient) {}
   async fetch(url: string, maxLength: number = 25000, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    let usingTinyFish = false;
     try {
+      maxLength = Number.isFinite(maxLength) ? Math.min(120000, Math.max(1, Math.floor(maxLength))) : 25000;
+      if (this.tinyfish?.isConfigured()) {
+        usingTinyFish = true;
+        const page = await this.tinyfish.fetch(url, signal);
+        const finalUrl = page.final_url || page.url;
+        const text = page.text.length > maxLength ? page.text.slice(0, maxLength) + '\n\n[Content truncated...]' : page.text;
+        const pageStatus = page.status_code === undefined ? 'Extraction: successful' : `Status: ${page.status_code}`;
+        return {
+          output: `URL: ${finalUrl}\n${pageStatus}\nContent-Type: text/markdown\nProvider: TinyFish\n${page.title ? `Title: ${page.title}\n` : ''}\n${text}`,
+          success: true,
+          metadata: { provider: 'tinyfish', url: finalUrl, title: page.title, ...(page.status_code !== undefined ? { statusCode: page.status_code } : {}) },
+        };
+      }
       const response = await this.network.fetch(url, { signal });
       url = response.url;
       if (response.status < 200 || response.status >= 300) {
@@ -703,8 +768,6 @@ export class BrowserFetch {
       }
       const contentType = String(response.headers['content-type'] || '');
       const text = response.body.toString('utf8');
-      maxLength = Number.isFinite(maxLength) ? Math.min(120000, Math.max(1, Math.floor(maxLength))) : 25000;
-
       // Simple HTML to text conversion
       let result: string;
       if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
@@ -723,7 +786,7 @@ export class BrowserFetch {
       };
     } catch (err: unknown) {
       const error = err as Error;
-      return { output: `Error fetching URL: ${error.message}`, success: false };
+      return { output: `Error fetching URL: ${error.message}`, success: false, ...(usingTinyFish ? { error: 'TINYFISH_FETCH_FAILED', metadata: { provider: 'tinyfish' } } : {}) };
     }
   }
 

@@ -150,7 +150,7 @@ test('real command cancellation kills a sleeping parent/grandchild while output 
 test('persistent shell sends pass abort through to terminal tree termination and settle promptly', { timeout: 3000 }, async () => {
   let kills = 0; const entered = deferred();
   const info = { id: 'terminal', shell: 'powershell', cwd: process.cwd(), running: true, createdAt: Date.now() };
-  const manager = { create: () => info, write() { entered.resolve(); }, output: () => ({ chunks: [], lastSeq: 0, running: true }), async terminate() { kills++; info.running = false; info.endedAt = Date.now(); } };
+  const manager = { create: () => info, list: () => [info], write() { entered.resolve(); }, output: () => ({ chunks: [], lastSeq: 0, running: true }), async terminate() { kills++; info.running = false; info.endedAt = Date.now(); } };
   const tools = new ShellSessionTools(process.cwd(), manager); await tools.execute('open', {}, 'owner');
   const controller = new AbortController(), pending = tools.execute('send', { session_id: 'terminal', command: 'Start-Sleep -Seconds 600' }, 'owner', controller.signal);
   await entered.promise; const started = Date.now(); controller.abort(); const result = await pending;

@@ -26,7 +26,7 @@ export interface McpServerInfo extends McpServerConfig { status: 'disconnected' 
 
 interface StdioConnection { child: ChildProcess; buffer: string; nextId: number; pending: Map<number, { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout }>; }
 
-function validateMcpArguments(value: unknown, schema: unknown, location = 'arguments', depth = 0, state = { nodes: 0 }): void {
+export function validateMcpArguments(value: unknown, schema: unknown, location = 'arguments', depth = 0, state = { nodes: 0 }): void {
   state.nodes++;
   if (depth > 12 || state.nodes > 20_000) throw new Error(`MCP input schema complexity exceeded at ${location}.`);
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return;
@@ -41,7 +41,7 @@ function validateMcpArguments(value: unknown, schema: unknown, location = 'argum
     : type === typeof value)) throw new Error(`MCP argument ${location} has an invalid type.`);
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     const record = value as Record<string, unknown>; const properties = rule.properties && typeof rule.properties === 'object' && !Array.isArray(rule.properties) ? rule.properties as Record<string, unknown> : {};
-    for (const required of Array.isArray(rule.required) ? rule.required : []) if (typeof required === 'string' && (!Object.prototype.hasOwnProperty.call(record, required) || record[required] === null || record[required] === undefined)) throw new Error(`Missing required MCP argument: ${location}.${required}`);
+    for (const required of Array.isArray(rule.required) ? rule.required : []) if (typeof required === 'string' && !Object.prototype.hasOwnProperty.call(record, required)) throw new Error(`Missing required MCP argument: ${location}.${required}`);
     if (rule.additionalProperties === false) for (const key of Object.keys(record)) if (!Object.prototype.hasOwnProperty.call(properties, key)) throw new Error(`Unknown MCP argument: ${location}.${key}`);
     for (const [key, child] of Object.entries(record)) if (Object.prototype.hasOwnProperty.call(properties, key)) validateMcpArguments(child, properties[key], `${location}.${key}`, depth + 1, state);
   }

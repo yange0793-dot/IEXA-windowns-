@@ -225,7 +225,7 @@ export class DesktopControlSession {
             if (payload.expectedNativeInstanceNonce && result.metadata?.noInputDispatched === true && result.metadata?.helperRestarted === true)
               dispatchedActions = Math.max(0, dispatchedActions - 1);
             try { const failure = JSON.parse(result.output); transportActualForeground = failure.actualForeground || failure.data?.actualForeground; } catch { /* Preserve original error. */ }
-            throw new Error(result.output);
+            throw Object.assign(new Error(result.output), { timedOut: result.timedOut, cancelled: result.cancelled });
           }
           let body: any; try { body = JSON.parse(result.output); } catch { throw new Error('Desktop transport returned invalid JSON.'); }
           return { result, data: body.data || body };
@@ -610,12 +610,14 @@ export class DesktopControlSession {
       owner.needsObservation = true;
       owner.pointerFallback = undefined;
       const message = (error as Error).message; const failedAt = phase;
-      const cancelled = !!signal?.aborted || leaseAborted;
+      const failure = error as Error & { timedOut?: boolean; cancelled?: boolean };
+      const cancelled = !!signal?.aborted || leaseAborted || failure.cancelled === true;
+      const timedOut = failure.timedOut === true;
       const takeover = /user takeover|desktop control paused by operator|control lease (?:revoked|transferred)/i.test(message);
       try { emit(cancelled ? 'cancelled' : takeover ? 'takeover' : 'failed'); } catch { /* Keep original failure if storage is unavailable. */ }
       // Include the current failed dispatch in recovery, not only the state loaded at startup.
       try { if (this.journalDir) owner.recovered = this.recover(context.owner); } catch { /* Original transport/journal failure remains authoritative. */ }
-      return { output: message + (foregroundRecovery ? '\n' + JSON.stringify({ foregroundRecovery }) : '') + (helperRecovery ? '\n' + JSON.stringify({helperRecovery}) : ''), success: false, cancelled, durationMs: Date.now() - started, metadata: { desktop: { operationId, phase, failedAt, completedSteps, dispatchedActions, acknowledgedActions, observationPending: !!postObservationError, postObservationError, ...(foregroundRecovery ? {foregroundRecovery} : {}), ...(helperRecovery ? {helperRecovery} : {}), inputMayHaveExecuted: dispatchedActions > 0, recovered: owner.recovered, verified: false, verificationMethod, events, userTakeover: takeover, control: controlStatus(), noAction: dispatchedActions === 0, recovery: 'observe_before_input' } } };
+      return { output: message + (foregroundRecovery ? '\n' + JSON.stringify({ foregroundRecovery }) : '') + (helperRecovery ? '\n' + JSON.stringify({helperRecovery}) : ''), success: false, cancelled, ...(timedOut ? { timedOut: true } : {}), durationMs: Date.now() - started, metadata: { desktop: { operationId, phase, failedAt, completedSteps, dispatchedActions, acknowledgedActions, observationPending: !!postObservationError, postObservationError, ...(foregroundRecovery ? {foregroundRecovery} : {}), ...(helperRecovery ? {helperRecovery} : {}), inputMayHaveExecuted: dispatchedActions > 0, recovered: owner.recovered, verified: false, verificationMethod, events, userTakeover: takeover, control: controlStatus(), noAction: dispatchedActions === 0, recovery: 'observe_before_input' } } };
     }
   }
 }

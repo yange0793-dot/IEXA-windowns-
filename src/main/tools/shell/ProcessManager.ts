@@ -64,6 +64,7 @@ export class ProcessManager {
           : boundedOutput(),
         success: false,
         exitCode: -1,
+        cancelled: reason === 'cancelled',
         timedOut: reason === 'timeout',
       });
       const finish = (result: ToolExecutionResult) => {
@@ -78,8 +79,13 @@ export class ProcessManager {
         child.off('close', onClose);
         child.stdout?.destroy();
         child.stderr?.destroy();
-        void settleWithin(Promise.resolve(terminationPromise).then(() => launch.cleanup?.()),
-          Math.max(250, Math.min(2500, policy.killGracePeriodMs + 250))).finally(() => resolve(result));
+        const cleanup = Promise.resolve(terminationPromise).then(() => launch.cleanup?.());
+        void (process.platform === 'win32' ? settleWithin(cleanup,
+          Math.max(250, Math.min(2500, policy.killGracePeriodMs + 250))) : cleanup).then(
+          () => resolve(result),
+          error => resolve({ ...result, success: false, output: `${result.output}\nProcess cleanup failed: ${(error as Error).message}`,
+            metadata: { ...result.metadata, cleanupFailed: true } }),
+        );
       };
       const append = (value: Buffer, target: 'stdout' | 'stderr') => {
         if (terminationReason) return;
@@ -99,6 +105,7 @@ export class ProcessManager {
         child.stdout?.pause();
         child.stderr?.pause();
         terminationPromise = terminateProcessTree(child, policy.killGracePeriodMs);
+        void terminationPromise.catch(() => {});
         forceFinishTimer = setTimeout(
           () => finish(terminatedResult(reason)),
           Math.max(50, policy.killGracePeriodMs),
@@ -131,6 +138,7 @@ export class ProcessManager {
     }
     const env: NodeJS.ProcessEnv = { ...process.env, IEXA_WORKSPACE: cwd, PYTHONIOENCODING: 'utf-8' };
     if (process.platform !== 'win32') {
+      if (shell !== 'auto') throw new Error(`Shell ${shell} is not supported on ${process.platform}; use auto (/bin/sh).`);
       return { child: spawn('/bin/sh', ['-lc', command], { cwd, env, windowsHide: true, detached: true }) };
     }
     // Electron sometimes inherits a stale/rewritten ComSpec value (or a PATH
@@ -187,7 +195,9 @@ async function createPowerShellLaunch(script: string, cwd: string, env: NodeJS.P
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'iexa-ps-'));
   const scriptPath = path.join(tempDir, 'command.ps1');
   const escapedCwd = cwd.replace(/'/g, "''");
-  const source = `${POWERSHELL_UTF8_PREAMBLE}\r\nSet-Location -LiteralPath '${escapedCwd}'\r\n${script}\r\n`;
+  const source = `${POWERSHELL_UTF8_PREAMBLE}\r\nSet-Location -LiteralPath '${escapedCwd}'\r\n$global:LASTEXITCODE = $null\r\n${script}\r\n`
+    + '$__iexaSuccess = $?\r\n'
+    + 'if ($__iexaSuccess) { exit 0 } elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 }\r\n';
   try {
     // Windows PowerShell 5.1 needs a BOM to decode non-ASCII script source as UTF-8.
     await fs.writeFile(scriptPath, `\uFEFF${source}`, 'utf8');
@@ -226,8 +236,7 @@ function truncateUtf8(value: string, maxBytes: number): string {
 export function terminateProcessTree(child: ChildProcess, gracePeriodMs: number): Promise<void> {
   if (!child.pid) return Promise.resolve();
   if (process.platform !== 'win32') {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
-    return Promise.resolve();
+    return terminatePosixTree(child, gracePeriodMs);
   }
 
   return new Promise((resolve) => {
@@ -275,6 +284,36 @@ export function terminateProcessTree(child: ChildProcess, gracePeriodMs: number)
     };
     attempt(0);
   });
+}
+
+async function terminatePosixTree(child: ChildProcess, gracePeriodMs: number): Promise<void> {
+  const pid = child.pid!;
+  const alive = (id: number): boolean => {
+    try { process.kill(id, 0); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+  };
+  // Our one-shot shells/hooks are detached group leaders. Keep addressing the
+  // group even after the leader exits so inherited-pipe grandchildren stop too.
+  const target = alive(-pid) ? -pid : pid;
+  const send = (signal: NodeJS.Signals) => {
+    try { process.kill(target, signal); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+  };
+  const wait = async (milliseconds: number): Promise<boolean> => {
+    const deadline = Date.now() + milliseconds;
+    while (alive(target)) {
+      if (Date.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return true;
+  };
+  send('SIGTERM');
+  // A brief graceful interval handles normal cleanup without allowing a
+  // signal-ignoring command to run throughout the old multi-second UI timeout.
+  if (await wait(Math.max(20, Math.min(200, gracePeriodMs)))) return;
+  send('SIGKILL');
+  if (!await wait(1000)) throw new Error('Process group did not exit after SIGKILL.');
 }
 
 /**

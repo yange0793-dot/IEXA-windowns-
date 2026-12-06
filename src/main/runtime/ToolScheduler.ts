@@ -21,12 +21,14 @@ export class ToolScheduler {
     if (tool.timeoutMs && Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0) timer = setTimeout(() => cancel('timed_out'), tool.timeoutMs);
     let result: ToolExecutionResult;
     try {
-      // Cooperative tools get a short cleanup window. An extension or provider
-      // that ignores abort must not hold the chat's terminal event forever.
-      // Shell/Desktop executors receive abort immediately and own process cleanup.
-      result = await awaitOrAbort(Promise.resolve().then(() => tool.execute(args, { ...context, signal: controller.signal,
+      const execution = Promise.resolve().then(() => tool.execute(args, { ...context, signal: controller.signal,
         onToolState: event => { if (acceptingEvents && !controller.signal.aborted) context.onToolState?.(event); },
-      })), controller.signal, 150);
+      }));
+      // These built-ins own real writes/processes and cooperative cleanup.
+      // A submitted rename or process termination must settle before the turn
+      // can announce cancellation and let a new turn mutate the same state.
+      const awaitCleanup = ['file_write', 'file_edit', 'shell_execute', 'shell_session'].includes(tool.name);
+      result = await (awaitCleanup ? execution : awaitOrAbort(execution, controller.signal, 150));
     } catch (error) {
       result = { output: (error as Error)?.message || 'Tool execution failed.', success: false };
     } finally {

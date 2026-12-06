@@ -228,7 +228,9 @@ export class GeminiProvider {
   }
 
   private convertTools(tools: AgentToolDefinition[]): Record<string, unknown>[] {
-    return tools.map((tool) => ({
+    return tools.map((tool) => tool.inputSchema ? {
+      name: tool.name, description: tool.description, parametersJsonSchema: tool.inputSchema,
+    } : ({
       name: tool.name,
       description: tool.description,
       parameters: {

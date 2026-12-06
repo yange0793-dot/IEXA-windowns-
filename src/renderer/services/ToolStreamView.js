@@ -18,6 +18,7 @@ const TOOL_ICONS = {
   job_output: 'scroll',
   goal: 'pin',
   file_read: 'file',
+  file_stat: 'info',
   file_write: 'file-plus',
   file_edit: 'edit',
   grep: 'search',
@@ -58,7 +59,7 @@ function canonicalToolName(name) {
 function toolVariant(name) {
   const canonical = canonicalToolName(name);
   if (['grep', 'glob', 'web_search', 'job_list'].includes(canonical)) return 'search';
-  if (['file_read', 'read_image', 'project_instructions', 'browser_fetch', 'job_output', 'memory_get'].includes(canonical)) return 'read';
+  if (['file_stat', 'file_read', 'read_image', 'project_instructions', 'browser_fetch', 'job_output', 'memory_get'].includes(canonical)) return 'read';
   if (['shell_execute', 'shell_session'].includes(canonical) || canonical.startsWith('terminal_')) return 'bash';
   if (canonical === 'file_write') return 'write';
   if (canonical === 'file_edit') return 'edit';
@@ -703,7 +704,7 @@ function handleToolResult(id, output, success, todos, fileChange, imageData, ima
   const info = currentToolBlocks[id];
   if (!info) return;
 
-  window.IexaToolLifecycleView.applyResult(info.block, { success, executionStatus, metadata }, setToolStepStatus);
+  window.IexaToolLifecycleView.applyResult(info.block, { output, success, executionStatus, metadata }, setToolStepStatus);
   info.block.dataset.finishedAt = String(Date.now());
   window.IexaChatActivity.updateTool(info.block, info.name, undefined, { success, output, fileChange, pluginUI });
   refreshToolGroupSummary(info.block.closest('.tool-steps'));

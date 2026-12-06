@@ -12,6 +12,8 @@ export interface AgentToolDefinition {
   parameters: Record<string, AgentToolParam>;
   required: string[];
   propertyOrdering?: string[];
+  /** Native JSON Schema from an external tool, preserved without lossy conversion. */
+  inputSchema?: Record<string, unknown>;
 }
 
 export interface AgentToolParam {
@@ -25,15 +27,16 @@ export interface AgentToolParam {
   required?: string[];
 }
 
-export function toolParamSchema(param: AgentToolParam): Record<string, unknown> {
+export function toolParamSchema(param: AgentToolParam, closeObjects = false): Record<string, unknown> {
   return {
     type: param.type,
     description: param.description,
     ...(param.enumValues ? { enum: param.enumValues } : {}),
     ...(param.minimum !== undefined ? { minimum: param.minimum } : {}),
     ...(param.maximum !== undefined ? { maximum: param.maximum } : {}),
-    ...(param.items ? { items: toolParamSchema(param.items) } : {}),
-    ...(param.properties ? { properties: Object.fromEntries(Object.entries(param.properties).map(([key, value]) => [key, toolParamSchema(value)])) } : {}),
+    ...(param.items ? { items: toolParamSchema(param.items, closeObjects) } : {}),
+    ...(param.properties ? { properties: Object.fromEntries(Object.entries(param.properties).map(([key, value]) => [key, toolParamSchema(value, closeObjects)])) } : {}),
+    ...(closeObjects && param.type === 'object' && param.properties ? { additionalProperties: false } : {}),
     ...(param.required ? { required: param.required } : {}),
   };
 }

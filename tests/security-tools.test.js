@@ -87,10 +87,38 @@ test('junction/symlink escape is denied for existing files and missing nested pa
 
 test('Windows path namespaces, ADS, reserved devices and ambiguous components are rejected', async (t) => {
   const { workspace } = fixture(t);
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
   for (const input of ['\\\\server\\share\\file', '//server/share/file', '\\\\?\\C:\\file', '\\\\.\\C:\\file', '\\??\\C:\\file', 'C:relative', 'C:', 'inside.txt:stream', 'NUL.txt', 'COM1', 'folder./file', 'folder /file', 'a\0b']) {
     await rejectBoth(input, [workspace], true);
+    assert.throws(() => new PathSandbox().resolveSync(input, { workspaceDir: workspace, permissionMode: 'full', allowMissing: true }));
+    await assert.rejects(new PathSandbox().resolve(input, { workspaceDir: workspace, permissionMode: 'full', allowMissing: true }));
   }
   await assert.rejects(new PathSandbox().resolve('//server/share/file', { workspaceDir: workspace, permissionMode: 'full', allowMissing: true }), code('PATH_NETWORK'));
+});
+
+test('POSIX filenames are not subjected to Windows device, stream or trailing-component rules', { skip: process.platform === 'win32' }, async (t) => {
+  const { workspace, outside } = fixture(t);
+  const sandbox = new PathSandbox();
+  for (const name of ['report:2026.txt', 'report.', 'report ', 'NUL.txt', 'COM1', 'C:relative', 'C:']) {
+    const target = path.join(workspace, name);
+    fs.writeFileSync(target, 'legal POSIX filename');
+    for (const permissionMode of ['plan', 'full']) {
+      const policy = { workspaceDir: workspace, permissionMode };
+      assert.equal(sandbox.resolveSync(name, policy).path, target);
+      assert.equal((await sandbox.resolve(name, policy)).path, target);
+    }
+    const tools = new FileTools({ permissionMode: 'full' });
+    assert.equal((await tools.readFile(name, workspace)).success, true, name);
+    assert.equal((await tools.writeFile(name, 'updated', workspace)).success, true, name);
+    assert.equal((await tools.editFile(name, 'updated', 'edited', workspace)).success, true, name);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'edited');
+  }
+  fs.writeFileSync(path.join(outside, 'report:2026.txt'), 'outside');
+  await rejectBoth(path.join(outside, 'report:2026.txt'), [workspace], false, 'PATH_OUTSIDE');
+  await rejectBoth('a\0b', [workspace], true, 'PATH_INVALID');
+  await rejectBoth('.iexa-config/report:2026.txt', [workspace], true, 'PATH_INTERNAL');
 });
 
 test('internal app paths are blocked both lexically and through aliases, except explicit full tools', async (t) => {

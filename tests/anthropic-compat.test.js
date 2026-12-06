@@ -143,10 +143,11 @@ test('restored Anthropic tool history does not replay calls without their thinki
   const saved = [{ role: 'assistant', content: 'done', toolCalls: [
     { id: 'old', name: 'shell_execute', args: { command: 'echo ok' }, result: { success: true, output: 'ok' } },
   ] }];
-  const anthro = AgentLoop.prototype.hydrateSavedTurn.call({ config: { provider: { name: 'anthropic' } } }, saved);
+  const toolRuntime = { registry: { has: () => false } };
+  const anthro = AgentLoop.prototype.hydrateSavedTurn.call({ config: { provider: { name: 'anthropic' }, toolRuntime } }, saved);
   assert.ok(anthro.some(m => m.parts.some(p => p.type === 'text' && p.text.includes('shell_execute'))));
   assert.ok(anthro.every(m => m.parts.every(p => p.type !== 'toolUse' && p.type !== 'toolResult')));
-  const other = AgentLoop.prototype.hydrateSavedTurn.call({ config: { provider: { name: 'openai' } } }, saved);
+  const other = AgentLoop.prototype.hydrateSavedTurn.call({ config: { provider: { name: 'openai' }, toolRuntime } }, saved);
   assert.ok(other.some(m => m.parts.some(p => p.type === 'toolUse')));
   assert.ok(other.some(m => m.parts.some(p => p.type === 'toolResult')));
 });

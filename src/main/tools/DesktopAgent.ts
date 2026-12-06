@@ -95,6 +95,7 @@ export class DesktopAgent {
   }
 
   private async start(): Promise<void> {
+    if (process.platform !== 'win32') throw new Error('Native Windows desktop control is unavailable on this platform. Use chromium-cdp with an explicit loopback cdpEndpoint.');
     await this.stopIncompatibleHelper();
     const helper = resolveDesktopHelper();
     const exe = helper?.executable, dll = helper?.dll;

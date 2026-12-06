@@ -47,10 +47,11 @@ export function parseSessionOutput(raw: string, beginToken: string, endToken: st
   }
   if (beginIndex < 0) return { found: false, lines: [], exitCode: null };
   const tail = lines[endIndex].trim().slice(endToken.length).trim();
+  const exitCode = /^-?\d+$/.test(tail) ? Number(tail) : Number.NaN;
   return {
     found: true,
     lines: lines.slice(beginIndex + 1, endIndex),
-    exitCode: /^-?\d+$/.test(tail) ? Number(tail) : null,
+    exitCode: Number.isSafeInteger(exitCode) ? exitCode : null,
   };
 }
 
@@ -94,8 +95,10 @@ function markerCommands(shell: TerminalShell): { begin: (token: string) => strin
   }
   if (shell === 'powershell') {
     return {
-      begin: token => `Write-Output "__IEXA_BEGIN_${token}__"`,
-      end: token => `Write-Output "__IEXA_END_${token}__$LASTEXITCODE"`,
+      begin: token => `$global:LASTEXITCODE = $null; Write-Output "__IEXA_BEGIN_${token}__"`,
+      // Capture $? before another statement resets it; split the marker so a
+      // wrapped terminal echo cannot be mistaken for the completion output.
+      end: token => `$__iexaSuccess = $?; $__iexaExitCode = if ($__iexaSuccess) { 0 } elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 }; Write-Output ("__IEXA_END_" + "${token}__" + $__iexaExitCode)`,
     };
   }
   return {
@@ -136,11 +139,21 @@ export class ShellSessionTools {
     this.manager = manager || new TerminalManager(4);
   }
 
+  private refreshSessions(): void {
+    const current = new Map(this.manager.list().map(info => [info.id, info]));
+    for (const [id, session] of this.sessions) {
+      const info = current.get(id);
+      if (info) session.info = info;
+      else this.sessions.delete(id);
+    }
+  }
+
   private owned(id: string, owner: string, allowEnded = false): OwnedSession {
+    this.refreshSessions();
     const session = this.sessions.get(id);
     if (!session) throw new Error(`未找到终端会话 ${id || '(空)'}。先调用 shell_session action=open。`);
     if (session.owner !== owner) throw new Error('该终端会话属于另一个对话，不能跨会话操作。');
-    if (!allowEnded && session.info.endedAt !== undefined) throw new Error('该终端会话已结束。请重新 open。');
+    if (!allowEnded && !session.info.running) throw new Error('该终端会话已结束。请重新 open。');
     return session;
   }
 
@@ -153,7 +166,10 @@ export class ShellSessionTools {
   private async runCommand(session: OwnedSession, command: string, timeoutSec: number, signal?: AbortSignal): Promise<ToolExecutionResult> {
     let termination: Promise<void> | undefined;
     const abort = () => {
-      if (!termination) termination = this.manager.terminate(session.info.id).then(() => {}, () => {});
+      if (!termination) {
+        termination = this.manager.terminate(session.info.id);
+        void termination.catch(() => {});
+      }
     };
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -176,6 +192,8 @@ export class ShellSessionTools {
     await this.writeLine(session.info.id, markers.end(token));
 
     let buffer = '';
+    let outputChars = 0;
+    let outputTruncated = false;
     let lastSeq = session.cursor;
     let done = false;
     while (Date.now() - started < timeoutMs) {
@@ -183,8 +201,17 @@ export class ShellSessionTools {
       const slice = this.manager.output(session.info.id, lastSeq);
       lastSeq = slice.lastSeq;
       if (slice.chunks.length) {
-        buffer += slice.chunks.map(chunk => chunk.text).join('');
-        if (buffer.length > MAX_MARKER_OUTPUT_CHARS * 2) buffer = buffer.slice(-MAX_MARKER_OUTPUT_CHARS * 2);
+        const appended = slice.chunks.map(chunk => chunk.text).join('');
+        outputChars += appended.length;
+        buffer += appended;
+        if (buffer.length > MAX_MARKER_OUTPUT_CHARS * 2) {
+          outputTruncated = true;
+          // Keep the begin marker and command prefix separately from the tail
+          // that carries the completion marker and final diagnostics.
+          buffer = buffer.slice(0, 60_000)
+            + `\n[... terminal output truncated; ${outputChars} characters received ...]\n`
+            + buffer.slice(-120_000);
+        }
       }
       if (hasEndMarker(buffer, endToken)) { done = true; break; }
       if (!slice.running) break;
@@ -203,35 +230,52 @@ export class ShellSessionTools {
 
     if (!parsed.found && !done) {
       const partial = stripTerminalControl(raw).replace(/\r\n/g, '\n').replace(/\r(?!\n)/g, '\n').trim();
+      const terminal = this.manager.list().find(info => info.id === session.info.id);
+      if (terminal && !terminal.running && terminal.endedAt !== undefined) {
+        session.info = terminal;
+        const exitCode = Number.isSafeInteger(terminal.exitCode) ? terminal.exitCode : null;
+        return {
+          output: `${partial.slice(-MAX_MARKER_OUTPUT_CHARS) || '(无输出)'}\n\n[${session.info.shell} · ${session.info.id.slice(0, 8)} · exit ${exitCode ?? '未知'} · ${elapsed}s；终端已结束]`,
+          success: exitCode === 0,
+          ...(exitCode !== null ? { exitCode } : {}),
+          metadata: { sessionId: session.info.id, exitCode, running: false, elapsedSec: Number(elapsed) },
+        };
+      }
       return {
         output: `命令在 ${timeoutSec}s 内未返回完成标记（可能仍在运行或进入了交互程序）。\n会话 ${session.info.id} 保持打开，可稍后用 action=read 取后续输出，或 action=close 结束。\n\n已收到的输出：\n${partial.slice(-4000) || '(无)'}`,
         success: false,
+        timedOut: true,
+        executionStatus: 'timed_out',
         metadata: { sessionId: session.info.id, timedOut: true, elapsedSec: Number(elapsed) },
       };
     }
 
     const text = body || '(无输出)';
     const capped = text.length > MAX_MARKER_OUTPUT_CHARS
-      ? `${text.slice(0, 60_000)}\n\n[... 输出共 ${text.length} 字符，中间 ${text.length - 90_000} 字符省略 ...]\n\n${text.slice(-30_000)}`
+      ? `${text.slice(0, 60_000)}\n\n[... 输出已截断，保留首尾内容 ...]\n\n${text.slice(-30_000)}`
       : text;
     return {
-      output: `${capped}\n\n[${session.info.shell} · ${session.info.id.slice(0, 8)} · exit ${parsed.exitCode ?? '未知'} · ${elapsed}s]`,
-      success: parsed.exitCode === null || parsed.exitCode === 0,
-      metadata: { sessionId: session.info.id, exitCode: parsed.exitCode, elapsedSec: Number(elapsed) },
+      output: `${capped}${outputTruncated ? `\n[Terminal output truncated; ${outputChars} characters received including framing.]` : ''}\n\n[${session.info.shell} · ${session.info.id.slice(0, 8)} · exit ${parsed.exitCode ?? '未知'} · ${elapsed}s]`,
+      success: parsed.exitCode === 0,
+      ...(parsed.exitCode !== null ? { exitCode: parsed.exitCode } : {}),
+      metadata: { sessionId: session.info.id, exitCode: parsed.exitCode, elapsedSec: Number(elapsed), ...(outputTruncated ? { outputTruncated: true, outputChars } : {}) },
     };
-    } finally { signal?.removeEventListener('abort', abort); }
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      if (termination) await termination;
+    }
   }
 
   async execute(action: string, args: Record<string, unknown>, owner: string, signal?: AbortSignal, defaultCwd?: string): Promise<ToolExecutionResult> {
     try {
       switch (action) {
         case 'open': {
-          const requested = String(args.shell || 'auto').toLowerCase();
-          const shell = ['cmd', 'powershell', 'bash', 'wsl'].includes(requested) ? requested : undefined;
+          const shell = String(args.shell || 'auto').toLowerCase();
           const rawCwd = String(args.cwd || '').trim();
           const base = defaultCwd || this.workspaceDir;
           const cwd = rawCwd ? path.resolve(base, rawCwd) : base;
           if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return { output: `目录不存在：${cwd}`, success: false };
+          this.refreshSessions();
           const running = [...this.sessions.values()].filter(item => item.info.running).length;
           if (running >= 4) return { output: '终端会话上限为 4 个。先 close 不用的会话。', success: false };
           const info = this.manager.create(cwd, shell);
@@ -270,6 +314,7 @@ export class ShellSessionTools {
           return { output: `已结束终端会话 ${session.info.id}。`, success: true };
         }
         case 'list': {
+          this.refreshSessions();
           const rows = [...this.sessions.values()].filter(item => item.owner === owner).map(item =>
             `- ${item.info.id} · ${item.info.shell} · ${item.info.cwd} · ${item.info.running ? '运行中' : '已结束'}`);
           return { output: rows.length ? rows.join('\n') : '(当前对话没有打开的终端会话)', success: true };
@@ -287,6 +332,7 @@ export class ShellSessionTools {
    * conversation (or a paired phone) from enumerating another's tty.
    */
   summaries(owner: string): ShellSessionSummary[] {
+    this.refreshSessions();
     return [...this.sessions.values()]
       .filter(item => item.owner === owner)
       .sort((a, b) => b.info.createdAt - a.info.createdAt)

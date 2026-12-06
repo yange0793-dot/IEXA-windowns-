@@ -316,7 +316,11 @@ function terminalFixture() {
       onExit(fn) { this.exit = fn; return { dispose: () => this.disposed++ }; },
       kill() { this.exit({ exitCode: 0 }); }, write() {}, resize() {},
     }; terminals.push(pty); return pty;
-  } }, child_process: { spawn() { throw new Error('No real subprocess expected'); } } })('terminals/TerminalManager');
+  } }, child_process: {
+    spawn() { throw new Error('No real subprocess expected'); },
+    execFile(_file, _args, _options, callback) { callback(null, ''); },
+    execFileSync() { return ''; },
+  } })('terminals/TerminalManager');
   return { TerminalManager, terminals };
 }
 

@@ -54,9 +54,9 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
           role: { type: 'string', description: 'Exact role or ControlType.' },
           elementId: { type: 'string', description: 'ID from this session’s latest observation.' },
         } },
-        elementId: { type: 'string', description: 'Semantic element ID from the latest observe. Optional: pass text instead to locate the control at click time, which is the reliable path for apps whose UI Automation tree is empty (Qt, canvas, games).' },
+        elementId: { type: 'string', description: 'Semantic element ID from the latest observe. Background and batch element actions require target or elementId. A single foreground native action may use label instead.' },
         role: { type: 'string', description: 'Role filter for find_element/click_element, such as button, search, edit, icon.' },
-        label: { type: 'string', description: 'Visible label of the control to locate. Use with click_element/type_element when elementId is unknown; resolution tries UI Automation, then OCR. This is how self-drawn UIs (Qt, canvas, games) are driven without coordinates.' },
+        label: { type: 'string', description: 'Visible control label for a single foreground native click_element/type_element action; resolution tries UI Automation, then OCR. Background, Chromium CDP and batch element actions require an observed target or elementId.' },
         replace: { type: 'boolean', description: 'For type/type_element, replace existing content by default. Verify caret and selected range before partial document replacement; moving down does not imply line start. For Save As, select the format first, then enter the complete filename and observe filename, directory and type together. CDP insert_text appends at the actual caret unless replace=true; Monaco/xterm use renderer keyboard input.' },
         value: { type: 'string', description: 'chromium-cdp: exact option value for select_option, or serialized input value for set_value. For an exact option label use text instead. Range/number values must satisfy min/max/step.' },
         forcePointer: { type: 'boolean', description: 'For click_element only, bypass UIA patterns and issue one managed physical click after a fresh observe. Use only when the prior pattern action returned effectObserved=false.' },
@@ -78,7 +78,7 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
         durationMs: { type: 'integer', description: 'Human-like pointer movement duration.' },
         button: { type: 'string', description: 'Mouse button.', enumValues: ['left', 'right', 'middle'] },
         count: { type: 'integer', description: 'Click, key or hotkey repeat count. hotkey repeats the complete chord 1–50 times (default 1); count must be an integer.' },
-        text: { type: 'string', description: 'Text to type, visible text to wait for, or — with click_element/type_element/find_element — the label of the control to locate. Targeting resolves UI Automation first, then OCR, so no coordinates are needed.' },
+        text: { type: 'string', description: 'Text to type or visible text to wait for. A single foreground native click_element/find_element action may also use it as a control label. Use label for the locator and text for the content when typing; background and batch element actions require target or elementId.' },
         intervalMs: { type: 'integer', description: 'Delay between typed characters.' },
         key: { type: 'string', description: 'One key for action=key, such as ENTER, TAB, ESC or F5. Never pass a chord such as CTRL+S or ALT+F4 here; use action=hotkey with a keys array. Native key/hotkey uses the observed window and focus without target. A confirmed focused native dropdown may support first-letter selection; observe its exact value afterward instead of blindly scrolling or repeating selection.' },
         keys: { type: 'array', description: 'Separate simultaneous key names for action=hotkey, e.g. ["CTRL","S"] or ["ALT","F4"]. Closing chords require allowClose=true. Do not pass the chord as a single string or use action=key.', items: { type: 'string', description: 'One key name, not a chord.' } },
@@ -194,9 +194,19 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
       propertyOrdering: ['tool_title', 'shell', 'command', 'timeout'],
     },
     {
+      name: 'file_stat',
+      description: 'Check whether a local file or directory exists and return its type, size and modification time without reading its contents. A missing path is a successful query with exists=false. Use before creating a new file or checking optional configuration; use file_read only when contents are needed.',
+      parameters: {
+        tool_title: { type: 'string', description: 'Concise purpose of the path check.' },
+        path: { type: 'string', description: 'Absolute path or path relative to the workspace.' },
+      },
+      required: ['tool_title', 'path'],
+      propertyOrdering: ['tool_title', 'path'],
+    },
+    {
       name: 'file_read',
       description:
-        'Read a file from the local filesystem. Returns file content with metadata. Rejects binary files. Faster than shell_execute for reading files. Paged reads end with a [Paged] trailer: the shown line range and the exact offset to continue from.',
+        'Read a file from the local filesystem. Returns file content with metadata. Rejects binary files. Faster than shell_execute for reading files. Paged reads report the next line offset. A line longer than max_length is explicitly truncated; a line offset cannot continue within that line.',
       parameters: {
         tool_title: {
           type: 'string',
@@ -216,7 +226,7 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
           description: 'Maximum number of lines to return (default: all lines up to max_length).',
         },
         max_length: {
-          type: 'integer', minimum: 1, maximum: 200000,
+          type: 'integer', minimum: 1, maximum: 120000,
           description: 'Maximum character length of returned content (default: 15000).',
         },
         direction: {
@@ -417,6 +427,16 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
   }
 
   tools.push(...sessionToolDefinitions(surface));
+  if (process.platform !== 'win32') {
+    const desktop = tools.find(tool => tool.name === 'desktop_control')!;
+    desktop.description = 'Operate an explicitly supplied loopback Chromium DevTools page. Set backend=chromium-cdp and cdpEndpoint, start with list_windows, then observe and use fresh semantic targets for input. Re-observe after navigation and verify the result before repeating an action. Native Windows UI Automation and isolated desktops are unavailable on this platform.';
+    desktop.parameters.backend.enumValues = ['chromium-cdp'];
+    desktop.parameters.backend.description = 'Select the backend explicitly requested for this task. This platform supports chromium-cdp with an explicit loopback cdpEndpoint.';
+    const shell = tools.find(tool => tool.name === 'shell_execute')!;
+    shell.description = 'Execute a command in a fresh POSIX /bin/sh process with stdout and stderr captured. Use POSIX shell syntax and installed command-line tools. Default timeout is 15 minutes (900s).';
+    shell.parameters.shell.enumValues = ['auto'];
+    shell.parameters.shell.description = 'auto executes the command with /bin/sh -lc on this platform.';
+  }
   return tools;
 }
 
@@ -432,7 +452,7 @@ export function sessionToolDefinitions(surface: ToolSurfaceOptions = {}): AgentT
         action: { type: 'string', description: 'open creates a shell; send runs a command and waits; read drains output since the last call; close terminates; list shows this conversation\'s sessions.', enumValues: ['open', 'send', 'read', 'close', 'list'] },
         session_id: { type: 'string', description: 'Session id returned by action=open. Required for send / read / close.' },
         command: { type: 'string', description: 'Command text for action=send. Multi-line input is submitted line by line.' },
-        shell: { type: 'string', description: 'Shell for action=open. auto picks PowerShell on Windows (or bash elsewhere).', enumValues: ['auto', 'cmd', 'powershell', 'bash', 'wsl'] },
+        shell: { type: 'string', description: 'Shell for action=open. auto picks PowerShell on Windows (or bash elsewhere).', enumValues: process.platform === 'win32' ? ['auto', 'cmd', 'powershell', 'bash', 'wsl'] : ['auto', 'bash'] },
         cwd: { type: 'string', description: 'Working directory for action=open. Relative paths resolve against the project root; defaults to the project root.' },
         timeout: { type: 'integer', minimum: 1, maximum: 900, description: 'Seconds to wait for the completion marker on send (default 120, max 900).' },
       },

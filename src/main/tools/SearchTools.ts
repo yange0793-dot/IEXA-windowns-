@@ -13,6 +13,7 @@
 import { constants } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { isMainThread, Worker } from 'worker_threads';
 import { ToolExecutionResult } from '../providers/types';
 import { PathPolicy, PathSandbox } from '../security/PathSandbox';
 
@@ -25,6 +26,7 @@ const MAX_GREP_RESULTS = 500;
 const MAX_GLOB_RESULTS = 1000;
 const CONCURRENCY = 8;
 const BINARY_PROBE = 8192;
+const SEARCH_TIMEOUT_MS = 120_000;
 
 const SKIP_DIRECTORIES = new Set([
   '.git', 'node_modules', 'dist', 'build', 'coverage', '__pycache__', 'venv',
@@ -35,7 +37,6 @@ const SKIP_DIRECTORIES = new Set([
 const SKIP_FILE_PATTERNS = [
   /\.(?:pem|key|p12|pfx|jks|keystore)$/i,
   /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.|$)/i,
-  /(?:^|[._-])(?:secrets?|credentials?|tokens?|private[_-]?key|service[_-]?account)(?:[._-]|$)/i,
 ];
 
 export interface GrepOptions {
@@ -52,6 +53,30 @@ export interface GlobOptions {
   pattern: string;
   path?: string;
   limit?: number;
+}
+
+export interface SearchWorkerRequest {
+  operation: 'grep' | 'glob';
+  args: Record<string, unknown>;
+  workspaceDir: string;
+  policy: Omit<PathPolicy, 'workspaceDir'>;
+}
+
+const TRUNCATION_REASONS = {
+  file_limit: 'file scan limit (5000)',
+  directory_limit: 'directory scan limit (5000)',
+  entry_limit: 'directory entry limit (50000)',
+  depth_limit: 'directory depth limit (64)',
+  unreadable_directory: 'one or more directories could not be read',
+  result_limit: 'result limit',
+};
+interface WalkState { reasons: Set<keyof typeof TRUNCATION_REASONS> }
+function searchMetadata(state: WalkState): Record<string, unknown> {
+  return { truncated: state.reasons.size > 0, truncationReasons: [...state.reasons] };
+}
+function truncationNotice(tool: string, state: WalkState): string {
+  const reasons = [...state.reasons].filter(reason => reason !== 'result_limit');
+  return reasons.length ? `\n[${tool}: truncated; ${reasons.map(reason => TRUNCATION_REASONS[reason]).join('; ')}. Unscanned files may contain matches; narrow the search path.]` : '';
 }
 
 /** Convert a glob (supports **, *, ?, {a,b}) into an anchored RegExp over '/' paths. */
@@ -71,15 +96,39 @@ export function globToRegExp(glob: string, ignoreCase = false): RegExp {
     }
     if (char === '?') { out += '[^/]'; continue; }
     if (char === '{') {
-      const end = source.indexOf('}', index);
+      let end = index + 1;
+      let depth = 1;
+      for (; end < source.length; end++) {
+        if (source[end] === '{') depth++;
+        if (source[end] === '}' && --depth === 0) break;
+      }
       if (end > index) {
-        const alternatives = source.slice(index + 1, end)
-          .split(',')
-          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-          .join('|');
-        out += `(?:${alternatives})`;
-        index = end;
-        continue;
+        if (end < source.length) {
+          const alternatives: string[] = [];
+          let start = index + 1;
+          let nesting = 0;
+          for (let cursor = start; cursor <= end; cursor++) {
+            if (source[cursor] === '{') nesting++;
+            if (source[cursor] === '}' && cursor < end) nesting--;
+            if (cursor === end || (source[cursor] === ',' && nesting === 0)) {
+              alternatives.push(globToRegExp(source.slice(start, cursor)).source.slice(1, -1));
+              start = cursor + 1;
+            }
+          }
+          out += `(?:${alternatives.join('|')})`;
+          index = end;
+          continue;
+        }
+      }
+    }
+    if (char === '[') {
+      const end = source.indexOf(']', index + 1);
+      if (end > index + 1) {
+        const body = source.slice(index + 1, end).replace(/^!/, '^');
+        if (!body.includes('/')) {
+          try { new RegExp(`[${body}]`); out += `(?!/)[${body}]`; index = end; continue; }
+          catch { /* An invalid class is matched literally. */ }
+        }
       }
     }
     out += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -93,10 +142,16 @@ type IgnoreMatcher = (relative: string, isDirectory: boolean) => boolean;
  * Parse the workspace-root .gitignore. Nested .gitignore files are intentionally
  * not read (documented); negation and directory-only rules are supported.
  */
-export async function loadGitignore(root: string): Promise<IgnoreMatcher> {
+export async function loadGitignore(root: string, policy?: PathPolicy): Promise<IgnoreMatcher> {
   const rules: Array<{ re: RegExp; negate: boolean; directoryOnly: boolean }> = [];
   let text = '';
-  try { text = await fs.readFile(path.join(root, '.gitignore'), 'utf8'); }
+  try {
+    const file = path.join(root, '.gitignore');
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) return () => false;
+    if (policy) await new PathSandbox().resolve(file, policy);
+    text = await fs.readFile(file, 'utf8');
+  }
   catch { return () => false; }
 
   for (const raw of text.split(/\r?\n/)) {
@@ -124,45 +179,57 @@ export async function loadGitignore(root: string): Promise<IgnoreMatcher> {
   };
 }
 
-function skippedFile(name: string): boolean {
-  return SKIP_FILE_PATTERNS.some((pattern) => pattern.test(name));
-}
-
 interface WalkEntry { absolute: string; relative: string; mtimeMs: number }
 
-async function* walkFiles(root: string, signal: AbortSignal, ignore: IgnoreMatcher): AsyncGenerator<WalkEntry> {
-  const pending: Array<{ directory: string; depth: number }> = [{ directory: root, depth: 0 }];
+async function* walkFiles(searchRoot: string, base: string, policy: PathPolicy, signal: AbortSignal, ignore: IgnoreMatcher, state: WalkState): AsyncGenerator<WalkEntry> {
+  const pending: Array<{ directory: string; depth: number }> = [{ directory: searchRoot, depth: 0 }];
+  const sandbox = new PathSandbox();
   let directories = 1;
   let files = 0;
   let entries = 0;
 
-  while (pending.length && files < MAX_FILES && entries < MAX_ENTRIES) {
-    if (signal.aborted) return;
+  while (pending.length) {
+    signal.throwIfAborted();
     const { directory, depth } = pending.pop()!;
     let handle;
-    try { handle = await fs.opendir(directory); }
-    catch { continue; }
+    try {
+      const stat = await fs.lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      const resolved = await sandbox.resolve(directory, policy);
+      handle = await fs.opendir(resolved.path);
+    } catch { state.reasons.add('unreadable_directory'); continue; }
     try {
       for (;;) {
-        if (files >= MAX_FILES || entries >= MAX_ENTRIES || signal.aborted) break;
+        signal.throwIfAborted();
         const entry = await handle.read();
         if (!entry) break;
+        if (entries >= MAX_ENTRIES) { state.reasons.add('entry_limit'); return; }
         entries++;
         if (entry.isSymbolicLink()) continue;
+        // Recursive discovery excludes application records, including its own
+        // audit query. Explicit full-access targets still pass through PathSandbox.
+        if (/^\.iexa-/i.test(entry.name)) continue;
         const absolute = path.join(directory, entry.name);
-        const relative = path.relative(root, absolute).split(path.sep).join('/');
+        const relative = path.relative(base, absolute).split(path.sep).join('/');
         if (entry.isDirectory()) {
-          if (depth >= MAX_DEPTH || directories >= MAX_DIRECTORIES) continue;
           if (SKIP_DIRECTORIES.has(entry.name.toLowerCase())) continue;
           if (ignore(relative, true)) continue;
+          if (depth >= MAX_DEPTH) { state.reasons.add('depth_limit'); continue; }
+          if (directories >= MAX_DIRECTORIES) { state.reasons.add('directory_limit'); continue; }
           pending.push({ directory: absolute, depth: depth + 1 });
           directories++;
         } else if (entry.isFile()) {
-          if (skippedFile(entry.name)) continue;
+          if (SKIP_FILE_PATTERNS.some(pattern => pattern.test(entry.name))) continue;
           if (ignore(relative, false)) continue;
+          if (files >= MAX_FILES) { state.reasons.add('file_limit'); return; }
           files++;
           let mtimeMs = 0;
-          try { mtimeMs = (await fs.lstat(absolute)).mtimeMs; } catch { continue; }
+          try {
+            await sandbox.resolve(absolute, policy);
+            const stat = await fs.lstat(absolute);
+            if (!stat.isFile() || stat.isSymbolicLink()) continue;
+            mtimeMs = stat.mtimeMs;
+          } catch { continue; }
           yield { absolute, relative, mtimeMs };
         }
       }
@@ -171,12 +238,15 @@ async function* walkFiles(root: string, signal: AbortSignal, ignore: IgnoreMatch
 }
 
 /** Read a regular file as UTF-8 text, rejecting binaries, links and oversized files. */
-async function readTextFile(absolute: string): Promise<string | undefined> {
+async function readTextFile(absolute: string, policy: PathPolicy): Promise<string | undefined> {
   try {
     const before = await fs.lstat(absolute);
     if (!before.isFile() || before.isSymbolicLink() || before.size > MAX_FILE_BYTES) return undefined;
+    const sandbox = new PathSandbox();
+    await sandbox.resolve(absolute, policy);
     const handle = await fs.open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
     try {
+      await sandbox.resolve(absolute, policy);
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return undefined;
       const buffer = Buffer.alloc(stat.size);
@@ -200,12 +270,54 @@ function splitLines(text: string): string[] {
 export class SearchTools {
   private readonly sandbox = new PathSandbox();
 
+  private runWorker(request: SearchWorkerRequest, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    const interrupted = (timedOut: boolean): ToolExecutionResult => ({
+      output: timedOut ? 'Search timed out before completion.' : 'Search cancelled before completion.',
+      success: false, timedOut, cancelled: !timedOut, executionStatus: timedOut ? 'timed_out' : 'cancelled',
+      metadata: { truncated: true, truncationReasons: [timedOut ? 'timeout' : 'cancelled'] },
+    });
+    if (signal?.aborted) return Promise.resolve(interrupted(false));
+    return new Promise(resolve => {
+      let worker: Worker;
+      try { worker = new Worker(path.join(__dirname, 'SearchWorker.js'), { workerData: request }); }
+      catch (error) { resolve({ output: `Search worker failed: ${(error as Error).message}`, success: false }); return; }
+      let settled = false;
+      const finish = (result: ToolExecutionResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        // RegExp.exec cannot observe AbortSignal. Termination interrupts the
+        // isolate itself, including regexes produced by glob and ignore rules.
+        void worker.terminate().then(() => resolve(result), error => resolve({
+          output: `Search worker cleanup failed: ${error.message}`, success: false,
+        }));
+      };
+      const abort = () => finish(interrupted(false));
+      const timer = setTimeout(() => finish(interrupted(true)), SEARCH_TIMEOUT_MS);
+      worker.once('message', (result: ToolExecutionResult) => finish(result));
+      worker.once('error', error => finish({ output: `Search worker failed: ${error.message}`, success: false }));
+      worker.once('exit', code => {
+        if (!settled) finish({ output: `Search worker exited without a result (code ${code}).`, success: false });
+      });
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+    });
+  }
+
+  private pathBase(root: string, workspaceDir: string, isFile: boolean): string {
+    const relative = path.relative(workspaceDir, root);
+    return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+      ? (isFile ? path.dirname(root) : root) : workspaceDir;
+  }
+
   private async resolveRoot(input: string | undefined, workspaceDir: string, policy: Omit<PathPolicy, 'workspaceDir'>): Promise<string> {
     const resolved = await this.sandbox.resolve(input && input.trim() ? input : '.', { ...policy, workspaceDir });
     return resolved.path;
   }
 
   async grep(args: Record<string, unknown>, workspaceDir: string, policy: Omit<PathPolicy, 'workspaceDir'>, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    if (isMainThread) return this.runWorker({ operation: 'grep', args, workspaceDir, policy }, signal);
     const pattern = String(args.pattern ?? '');
     if (!pattern) return { output: 'Error: pattern is required.', success: false };
     if (pattern.length > 4096) return { output: 'Error: pattern is too long (max 4096 characters).', success: false };
@@ -236,12 +348,16 @@ export class SearchTools {
 
     let targetIsFile = false;
     try { targetIsFile = (await fs.lstat(root)).isFile(); } catch { /* handled below */ }
+    const base = this.pathBase(root, workspaceDir, targetIsFile);
+    const external = base !== workspaceDir;
 
     const startedAt = Date.now();
     const matches: Array<{ relative: string; line: number; text: string; before: string[]; after: string[] }> = [];
     let scanned = 0;
     let skippedBinary = 0;
     let truncated = false;
+    const state: WalkState = { reasons: new Set() };
+    const pathPolicy: PathPolicy = { ...policy, workspaceDir };
 
     const consider = async (absolute: string, relative: string): Promise<void> => {
       if (matches.length >= limit) { truncated = true; return; }
@@ -249,7 +365,7 @@ export class SearchTools {
         const subject = basenameFilter ? (relative.split('/').pop() || relative) : relative;
         if (!fileFilter.test(subject)) return;
       }
-      const text = await readTextFile(absolute);
+      const text = await readTextFile(absolute, pathPolicy);
       if (text === undefined) { skippedBinary++; return; }
       scanned++;
       const lines = splitLines(text);
@@ -257,7 +373,7 @@ export class SearchTools {
         if (matcher(lines[index]) < 0) continue;
         if (matches.length >= limit) { truncated = true; return; }
         matches.push({
-          relative,
+          relative: external ? absolute : relative,
           line: index + 1,
           text: lines[index],
           before: contextLines ? lines.slice(Math.max(0, index - contextLines), index) : [],
@@ -267,28 +383,24 @@ export class SearchTools {
       }
     };
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 120_000);
-    const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    try {
-      if (targetIsFile) {
-      let singleRelative = path.relative(workspaceDir, root).split(path.sep).join('/');
-      if (!singleRelative || singleRelative.startsWith('../')) singleRelative = path.basename(root);
+    const combined = signal || new AbortController().signal;
+    if (targetIsFile) {
+      const singleRelative = path.relative(base, root).split(path.sep).join('/') || path.basename(root);
       await consider(root, singleRelative);
     } else {
-        const ignore = await loadGitignore(workspaceDir);
-        const batch: Array<Promise<void>> = [];
-        for await (const entry of walkFiles(root, combined, ignore)) {
-          batch.push(consider(entry.absolute, entry.relative));
-          if (batch.length >= CONCURRENCY) { await Promise.all(batch); batch.length = 0; }
-          if (matches.length >= limit) { truncated = true; break; }
-        }
-        await Promise.all(batch);
+      const ignore = await loadGitignore(base, pathPolicy);
+      const batch: Array<Promise<void>> = [];
+      for await (const entry of walkFiles(root, base, pathPolicy, combined, ignore, state)) {
+        batch.push(consider(entry.absolute, entry.relative));
+        if (batch.length >= CONCURRENCY) { await Promise.all(batch); batch.length = 0; }
+        if (matches.length >= limit) { truncated = true; break; }
       }
-    } finally { clearTimeout(timer); }
+      await Promise.all(batch);
+    }
+    if (truncated) state.reasons.add('result_limit');
 
     if (!matches.length) {
-      return { output: `No matches for ${fixed ? 'text' : 'pattern'} ${JSON.stringify(pattern)} (${scanned} files scanned).`, success: true };
+      return { output: `No matches for ${fixed ? 'text' : 'pattern'} ${JSON.stringify(pattern)} (${scanned} files scanned).${truncationNotice('grep', state)}`, success: true, metadata: searchMetadata(state) };
     }
 
     matches.sort((a, b) => a.relative.localeCompare(b.relative) || a.line - b.line);
@@ -303,10 +415,11 @@ export class SearchTools {
     }
     if (truncated) lines.push(`[grep: stopped at ${matches.length} matches; narrow pattern or path for the rest]`);
     lines.push(`[grep: ${matches.length} match(es) in ${scanned} file(s), ${Date.now() - startedAt}ms${skippedBinary ? `, ${skippedBinary} binary/oversized skipped` : ''}]`);
-    return { output: lines.join('\n'), success: true };
+    return { output: lines.join('\n') + truncationNotice('grep', state), success: true, metadata: searchMetadata(state) };
   }
 
   async glob(args: Record<string, unknown>, workspaceDir: string, policy: Omit<PathPolicy, 'workspaceDir'>, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    if (isMainThread) return this.runWorker({ operation: 'glob', args, workspaceDir, policy }, signal);
     const pattern = String(args.pattern ?? '');
     if (!pattern) return { output: 'Error: pattern is required.', success: false };
     if (pattern.length > 512) return { output: 'Error: pattern is too long (max 512 characters).', success: false };
@@ -320,41 +433,41 @@ export class SearchTools {
 
     let targetIsFile = false;
     try { targetIsFile = (await fs.lstat(root)).isFile(); } catch { /* handled below */ }
+    const base = this.pathBase(root, workspaceDir, targetIsFile);
+    const external = base !== workspaceDir;
 
     const startedAt = Date.now();
     const found: WalkEntry[] = [];
     let scanned = 0;
     let truncated = false;
+    const state: WalkState = { reasons: new Set() };
+    const pathPolicy: PathPolicy = { ...policy, workspaceDir };
 
     if (targetIsFile) {
-      let singleRelative = path.relative(workspaceDir, root).split(path.sep).join('/');
-      if (!singleRelative || singleRelative.startsWith('../')) singleRelative = path.basename(root);
+      const singleRelative = path.relative(base, root).split(path.sep).join('/') || path.basename(root);
       if (matcher.test(singleRelative) || matcher.test(path.basename(root))) {
         found.push({ absolute: root, relative: singleRelative, mtimeMs: 0 });
       }
       scanned = 1;
     } else {
-      const ignore = await loadGitignore(workspaceDir);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 120_000);
-      const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      try {
-        for await (const entry of walkFiles(root, combined, ignore)) {
-          scanned++;
-          if (matcher.test(entry.relative)) {
-            found.push(entry);
-            if (found.length >= limit) { truncated = true; break; }
-          }
+      const ignore = await loadGitignore(base, pathPolicy);
+      const combined = signal || new AbortController().signal;
+      for await (const entry of walkFiles(root, base, pathPolicy, combined, ignore, state)) {
+        scanned++;
+        if (matcher.test(entry.relative)) {
+          found.push(entry);
+          if (found.length >= limit) { truncated = true; break; }
         }
-      } finally { clearTimeout(timer); }
+      }
     }
+    if (truncated) state.reasons.add('result_limit');
 
-    if (!found.length) return { output: `No files match ${JSON.stringify(pattern)} (${scanned} files scanned).`, success: true };
+    if (!found.length) return { output: `No files match ${JSON.stringify(pattern)} (${scanned} files scanned).${truncationNotice('glob', state)}`, success: true, metadata: searchMetadata(state) };
 
     found.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relative.localeCompare(b.relative));
-    const lines = found.map((entry) => entry.relative);
+    const lines = found.map((entry) => external ? entry.absolute : entry.relative);
     if (truncated) lines.push(`[glob: stopped at ${found.length} files; narrow the pattern for the rest]`);
     lines.push(`[glob: ${found.length} file(s) in ${scanned} scanned, ${Date.now() - startedAt}ms]`);
-    return { output: lines.join('\n'), success: true };
+    return { output: lines.join('\n') + truncationNotice('glob', state), success: true, metadata: searchMetadata(state) };
   }
 }

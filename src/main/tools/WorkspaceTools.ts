@@ -146,7 +146,7 @@ export class ScheduledTaskTools {
         `已创建定时任务「${task.title}」(${task.id})。`,
         `时间：${describeSchedule(task.schedule)}`,
         '状态：未启用。定时任务会在你不在场时自动执行，所以默认不开启；',
-        '请在侧栏「定时任务」里确认内容后再启用它，或用 schedule_enable 打开。',
+        `请在侧栏「定时任务」里确认内容后再启用它，或调用 schedule_manage（taskId="${task.id}", action="enable", confirm=true）。`,
       ].join('\n'),
       success: true,
     };

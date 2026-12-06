@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, execFileSync, spawn } from 'child_process';
 import { IPty, spawn as spawnPty } from 'node-pty';
 
 export type TerminalShell = 'cmd' | 'powershell' | 'bash' | 'wsl';
@@ -23,6 +23,7 @@ interface TerminalSessionRecord {
   cols: number;
   rows: number;
   stopping?: boolean;
+  termination?: Promise<void>;
   dataSubscription?: { dispose(): void };
   exitSubscription?: { dispose(): void };
   exitWaiters: Array<() => void>;
@@ -76,7 +77,12 @@ export class TerminalManager {
     };
     this.sessions.set(record.id, record);
     record.dataSubscription = pty.onData((value) => this.append(record, value));
-    record.exitSubscription = pty.onExit(({ exitCode }) => this.finalize(record, exitCode));
+    record.exitSubscription = pty.onExit(({ exitCode }) => {
+      if (process.platform !== 'win32' && record.stopping) {
+        record.exitCode = exitCode;
+        record.exitWaiters.splice(0).forEach(resolve => resolve());
+      } else this.finalize(record, exitCode);
+    });
     return this.info(record);
   }
 
@@ -124,6 +130,16 @@ export class TerminalManager {
     for (const record of this.sessions.values()) {
       if (record.endedAt === undefined) {
         record.stopping = true;
+        if (process.platform !== 'win32' && Number.isSafeInteger(record.pty.pid) && record.pty.pid > 0) {
+          try {
+            const tree = posixDescendants(execFileSync('/bin/ps', ['-ax', '-o', 'pid=,ppid='], {
+              encoding: 'utf8', timeout: 1000, maxBuffer: 8 * 1024 * 1024,
+            }), [record.pty.pid]);
+            signalPosixPids(tree, 'SIGKILL');
+          } catch {
+            try { process.kill(-record.pty.pid, 'SIGKILL'); } catch {}
+          }
+        }
         killPtyWithoutConsoleEnumeration(record.pty);
       }
       record.dataSubscription?.dispose();
@@ -165,7 +181,11 @@ export class TerminalManager {
   }
 
   private resolveShell(value?: string): TerminalShell {
-    const requested = String(value || '').toLowerCase();
+    const requested = String(value || 'auto').toLowerCase();
+    if (process.platform !== 'win32') {
+      if (requested === 'auto' || requested === 'bash') return 'bash';
+      throw new Error(`Shell ${requested} is not supported on ${process.platform}; use bash.`);
+    }
     if (requested === 'cmd' || requested === 'powershell' || requested === 'bash' || requested === 'wsl') return requested;
     return process.platform === 'win32' ? 'powershell' : 'bash';
   }
@@ -177,9 +197,7 @@ export class TerminalManager {
     // usage text instead of opening a usable prompt. Start it interactively;
     // subsequent commands are written through IPty.write().
     if (shell === 'powershell') return { file: process.env.SystemRoot ? `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : 'powershell.exe', args: ['-NoLogo', '-NoProfile', '-NoExit'] };
-    if (shell === 'wsl') return process.platform === 'win32'
-      ? { file: 'wsl.exe', args: ['--shell-type', 'login'] }
-      : { file: 'bash', args: ['--noprofile', '--norc', '-i'] };
+    if (shell === 'wsl') return { file: 'wsl.exe', args: ['--shell-type', 'login'] };
     const gitBash = process.env.ProgramFiles ? `${process.env.ProgramFiles}\\Git\\bin\\bash.exe` : '';
     return { file: process.platform === 'win32' && gitBash ? gitBash : 'bash', args: ['--noprofile', '--norc', '-i'] };
   }
@@ -195,7 +213,15 @@ export class TerminalManager {
   }
 
   private async terminateRecord(record: TerminalSessionRecord): Promise<void> {
+    if (record.termination) return record.termination;
     if (record.endedAt !== undefined) return;
+    if (process.platform !== 'win32') {
+      record.stopping = true;
+      record.termination = this.terminatePosixRecord(record);
+      try { await record.termination; }
+      finally { record.termination = undefined; }
+      return;
+    }
     if (record.stopping) {
       await new Promise<void>((resolve) => record.exitWaiters.push(resolve));
       return;
@@ -214,6 +240,24 @@ export class TerminalManager {
     if (record.endedAt === undefined) this.finalize(record, -1);
   }
 
+  private async terminatePosixRecord(record: TerminalSessionRecord): Promise<void> {
+    const pid = record.pty.pid;
+    const owned = await readPosixDescendants([pid]);
+    signalPosixPids(owned, 'SIGTERM');
+    killPtyWithoutConsoleEnumeration(record.pty);
+    if (!await waitForPosixExit(owned, 200)) {
+      // Interactive shells put foreground jobs in separate process groups.
+      // Discover descendants before killing the shell, and retain their PIDs
+      // after reparenting so a closed PTY cannot strand a running job.
+      const remaining = owned.filter(posixPidAlive);
+      const current = await readPosixDescendants(remaining);
+      const targets = [...new Set([...remaining, ...current])];
+      signalPosixPids(targets, 'SIGKILL');
+      if (!await waitForPosixExit(targets, 1000)) throw new Error('Terminal processes did not exit after SIGKILL.');
+    }
+    this.finalize(record, record.exitCode ?? -1);
+  }
+
   private finalize(record: TerminalSessionRecord, exitCode: number | null): void {
     if (record.endedAt !== undefined) return;
     record.endedAt = Date.now();
@@ -227,6 +271,52 @@ export class TerminalManager {
     record.exitWaiters.splice(0).forEach((resolve) => resolve());
     this.trimSessions();
   }
+}
+
+function posixPidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+}
+
+function posixDescendants(output: string, roots: number[]): number[] {
+  const rows = output.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number));
+  const present = new Set(rows.map(([pid]) => pid));
+  const owned = new Set(roots.filter(pid => Number.isSafeInteger(pid) && pid > 0 && present.has(pid)));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [pid, parent] of rows) {
+      if (Number.isSafeInteger(pid) && pid > 0 && owned.has(parent) && !owned.has(pid)) {
+        owned.add(pid); changed = true;
+      }
+    }
+  }
+  return [...owned].reverse();
+}
+
+function readPosixDescendants(roots: number[]): Promise<number[]> {
+  return new Promise((resolve, reject) => {
+    execFile('/bin/ps', ['-ax', '-o', 'pid=,ppid='], {
+      encoding: 'utf8', timeout: 1000, maxBuffer: 8 * 1024 * 1024,
+    }, (error, stdout) => error ? reject(error) : resolve(posixDescendants(stdout, roots)));
+  });
+}
+
+function signalPosixPids(pids: number[], signal: NodeJS.Signals): void {
+  for (const pid of pids) {
+    try { process.kill(pid, signal); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+  }
+}
+
+async function waitForPosixExit(pids: number[], milliseconds: number): Promise<boolean> {
+  const deadline = Date.now() + milliseconds;
+  while (pids.some(posixPidAlive)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return true;
 }
 
 /**
