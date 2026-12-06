@@ -69,6 +69,7 @@ let server = null;
 let ideHost = null;
 let tray = null;
 let updateService = null;
+let backendReady = false;
 let isQuitting = false;
 let windowStateSaveTimer = null;
 let desktopLiveStateSaveTimer = null;
@@ -752,6 +753,27 @@ function showError(title, message) {
 }
 
 // ---- Start the backend server ----
+async function setDesktopSessionCookie(credentials) {
+  const cookie = { url: `http://${LOOPBACK_HOST}:${PORT}`, name: credentials.cookieName, value: credentials.token, path: '/', httpOnly: true, sameSite: 'strict' };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let timer;
+    const timeout = new Error('Desktop session initialization timed out');
+    try {
+      // A stalled Chromium cookie write must not leave startup pending forever.
+      await Promise.race([
+        session.defaultSession.cookies.set(cookie),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(timeout), 10000); }),
+      ]);
+      return;
+    } catch (error) {
+      if (error !== timeout || attempt === 1) throw error;
+      console.warn('[IEXA] Desktop session initialization stalled; retrying once');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function startBackendServer() {
   return new Promise((resolve, reject) => {
     try {
@@ -761,8 +783,9 @@ function startBackendServer() {
 
       const { startServer, getServerCredentials } = require(serverPath);
       startServer(PORT, false, LOOPBACK_HOST).then(async (srv) => {
+        server = srv;
         const credentials = getServerCredentials(srv);
-        await session.defaultSession.cookies.set({ url: `http://${LOOPBACK_HOST}:${PORT}`, name: credentials.cookieName, value: credentials.token, path: '/', httpOnly: true, sameSite: 'strict' });
+        await setDesktopSessionCookie(credentials);
         try {
           require('./resources/local-agent-endpoint.cjs').publishAgentEndpoint({
             app, workspaceDir: path.dirname(workspaceFile('.iexa-agent-endpoint.json')),
@@ -771,7 +794,6 @@ function startBackendServer() {
         } catch {
           console.warn('[IEXA] Local Agent endpoint discovery unavailable');
         }
-        server = srv;
         console.log('[IEXA] Backend server ready on port', PORT);
         resolve();
       }).catch((err) => {
@@ -1175,6 +1197,7 @@ app.whenReady().then(async () => {
     });
     await startBackendServer();
     await waitForServer();
+    backendReady = true;
     installDisplayMediaHandler();
     createWindow();
     installPetHost();
@@ -1198,7 +1221,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
+  if (backendReady && BrowserWindow.getAllWindows().length === 0) {
     createWindow();
   }
 });
