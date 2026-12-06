@@ -13,6 +13,7 @@ import { isGlm53FlashModel, isGptReasoningModel } from './ModelCapabilities';
 export class OpenAIProvider {
   readonly name: string;
   readonly model: string;
+  readonly historyRoundLimit?: number;
   private apiKey: string;
   private userAgent?: string;
   private baseURL: string;
@@ -33,6 +34,10 @@ export class OpenAIProvider {
     this.apiKey = config.apiKey;
     this.userAgent = config.userAgent;
     this.baseURL = config.baseURL || 'https://api.openai.com';
+    const host = new URL(this.baseURL).hostname.toLowerCase();
+    if (['chatflowsai.com', 'omniai.cc'].some(domain => host === domain || host.endsWith('.' + domain))) {
+      this.historyRoundLimit = 99;
+    }
     this.thinkingLevel = config.thinkingLevel || 'medium';
     this.reasoningLevels = config.reasoningLevels;
     this.fastMode = config.fastMode === true;

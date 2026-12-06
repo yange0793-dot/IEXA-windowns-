@@ -755,7 +755,11 @@ export class AgentLoop {
       tools,
       systemPrompt,
       this.config.maxTokens || this.config.provider.defaultMaxTokens,
-      { thresholdRatio: this.compactionThresholdRatio },
+      {
+        thresholdRatio: this.compactionThresholdRatio,
+        historyRoundLimit: this.config.provider.historyRoundLimit,
+        summaryTimeoutMs: this.config.provider.historyRoundLimit ? 600_000 : undefined,
+      },
     );
     this.compactor = compactor;
     if (!resuming) {
@@ -792,6 +796,7 @@ export class AgentLoop {
         // unchanged path (below threshold) must not print one.
         if (compactedHistory !== this.agentHistory) {
           this.agentHistory = compactedHistory;
+          this.providerTurnContext = {};
           callbacks.onCompacted?.({
             before: beforeCompaction.usedTokens,
             after: compactor.status(compactedHistory).usedTokens,
@@ -1062,6 +1067,7 @@ export class AgentLoop {
             if (this.isAborted) { callbacks.onCancelled(); return; }
             if (compacted !== beforeHistory) {
               this.agentHistory = compacted;
+              this.providerTurnContext = {};
               callbacks.onCompacted?.({
                 before: beforeCompaction.usedTokens,
                 after: compactor.status(compacted).usedTokens,

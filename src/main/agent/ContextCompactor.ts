@@ -114,6 +114,8 @@ export interface ContextCompactionOptions {
    * the limit can raise it to 1.0 and accept the output-reserve clamp instead.
    */
   thresholdRatio?: number;
+  /** Compact before a gateway's native response-history limit, even below the token threshold. */
+  historyRoundLimit?: number;
 }
 
 function clip(text: string, limit: number): string {
@@ -265,7 +267,9 @@ export class ContextCompactor {
     const before = this.status(history);
     onStatus(before);
     checkAbort(signal);
-    if (before.usedTokens < before.compactThreshold) return history;
+    const roundLimit = this.options.historyRoundLimit;
+    const rounds = history.filter(message => message.role === 'assistant').length + 1;
+    if (before.usedTokens < before.compactThreshold && (!roundLimit || rounds < roundLimit)) return history;
     return this.compact(history, onStatus, signal);
   }
 
@@ -347,12 +351,19 @@ export class ContextCompactor {
     // An oversized restored checkpoint can itself be the old span.
     if (checkpointRemoved) cuts.unshift(0);
     // Prefer the budgeted tail; advance to a smaller safe tail only if necessary.
-    const preferred = cuts.filter(cut => cut <= start).at(-1) ?? cuts[0];
+    // A large token window can otherwise retain all 100 short tool cycles.
+    // Bound the native tail too; only complete tool transactions may be cut.
+    const roundLimit = this.options.historyRoundLimit;
+    const retainedRounds = roundLimit ? Math.min(16, roundLimit - 2) : 0;
+    const assistantIndexes = clean.flatMap((message, index) => message.role === 'assistant' ? [index] : []);
+    const roundStart = retainedRounds > 0 ? assistantIndexes.at(-retainedRounds) ?? 0 : 0;
+    const eligibleCuts = cuts.filter(cut => cut >= roundStart);
+    const preferred = eligibleCuts.filter(cut => cut <= start).at(-1) ?? eligibleCuts[0];
     if (preferred === undefined) return exhausted();
     let oldHistory: AgentMessage[] = [];
     let recentHistory: AgentMessage[] = [];
     let summaryTokens = 0;
-    for (const cut of cuts.filter(cut => cut >= preferred)) {
+    for (const cut of eligibleCuts.filter(cut => cut >= preferred)) {
       oldHistory = clean.slice(0, cut).filter((_, index) => index !== latestUser);
       recentHistory = latestUser < cut ? [clean[latestUser], ...clean.slice(cut)] : clean.slice(cut);
       // Always start with a user checkpoint to satisfy provider role ordering.
@@ -391,7 +402,8 @@ export class ContextCompactor {
       { type: 'text', text: `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}` }, ...first.parts,
     ] }, ...recentHistory.slice(1)];
     if (estimateMessageTokens(compacted) >= estimateMessageTokens(history)
-      || estimateRequestTokens(compacted, this.systemPrompt, this.tools) >= threshold) return exhausted();
+      || estimateRequestTokens(compacted, this.systemPrompt, this.tools) >= threshold
+      || roundLimit && compacted.filter(message => message.role === 'assistant').length + 1 >= roundLimit) return exhausted();
     this.summary = summary;
     this.lastReportedInputTokens = 0;
     this.lastUsageEstimate = 0;

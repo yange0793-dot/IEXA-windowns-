@@ -13,6 +13,8 @@ export interface LLMProvider {
   readonly name: string;
   readonly model: string;
   readonly defaultMaxTokens: number;
+  /** Maximum native model-response history accepted by this endpoint. */
+  readonly historyRoundLimit?: number;
   streamMessage(
     messages: AgentMessage[],
     systemPrompt: string,
