@@ -34,7 +34,7 @@ export interface JobBridge {
   output(sessionId: string, jobId: string): { job: JobSummary; output: string; recorded: boolean } | null;
 }
 
-export interface ToolRuntimeConfig { workspaceDir: string; memoryDir: string; memoryEnabled?: boolean; auditDir?: string; permissionResolver?: ConstructorParameters<typeof PermissionManager>[1]; permissionMode?: PermissionMode; budget?: BudgetManager; desktopCaptureFrames?: boolean; pathMode?: 'workspace' | 'selected-roots'; selectedRoots?: readonly string[]; questionResolver?: QuestionResolver; hooks?: () => HookSpec[]; shellSessions?: ShellSessionTools; jobBridge?: JobBridge; goalStore?: GoalStore; bots?: { store: BotStore; callerTools: () => string[]; defaultProfile: () => string }; scheduledTasks?: { scheduler: TaskScheduler; defaultProfile: () => string; defaultSession: () => string }; }
+export interface ToolRuntimeConfig { workspaceDir: string; skillsDir?: string | null; memoryDir: string; memoryEnabled?: boolean; auditDir?: string; permissionResolver?: ConstructorParameters<typeof PermissionManager>[1]; permissionMode?: PermissionMode; budget?: BudgetManager; desktopCaptureFrames?: boolean; pathMode?: 'workspace' | 'selected-roots'; selectedRoots?: readonly string[]; questionResolver?: QuestionResolver; hooks?: () => HookSpec[]; shellSessions?: ShellSessionTools; jobBridge?: JobBridge; goalStore?: GoalStore; bots?: { store: BotStore; callerTools: () => string[]; defaultProfile: () => string }; scheduledTasks?: { scheduler: TaskScheduler; defaultProfile: () => string; defaultSession: () => string }; }
 /** A tool that was advertised but has no store behind it in this build. */
 function notWired(name: string): ToolExecutionResult {
   return { output: `${name} 在此会话不可用：服务端未装配对应的存储。`, success: false, executionStatus: 'failed' };
@@ -50,6 +50,7 @@ export class ToolRuntime {
   private readonly budget: BudgetManager;
   private readonly shell: ShellExecutor;
   private readonly files = new FileTools(() => this.pathPolicy());
+  private readonly skillReadRoots: readonly string[];
   private permissionMode: PermissionMode;
   private readonly memory: MemoryTools;
   private readonly tinyfish = new TinyFishClient();
@@ -69,6 +70,7 @@ export class ToolRuntime {
 
   constructor(private readonly config: ToolRuntimeConfig) {
     this.permissionMode = config.permissionMode || 'risk';
+    this.skillReadRoots = config.skillsDir ? [this.sandbox.resolveSync('.', { workspaceDir: config.skillsDir }).path] : [];
     this.permissions = new PermissionManager(config.auditDir || path.join(config.workspaceDir, '.iexa-audit'), config.permissionResolver, config.permissionMode || 'risk');
     this.budget = config.budget || new BudgetManager();
     this.shell = new ShellExecutor(config.workspaceDir);
@@ -83,7 +85,7 @@ export class ToolRuntime {
   async initialize(): Promise<void> { await this.memory.initialize(); }
   grantPermission(sessionId: string, toolName: string): void { this.permissions.grant(sessionId, toolName); }
   setPermissionMode(mode: PermissionMode): void { this.permissionMode = mode; this.permissions.setMode(mode); }
-  private pathPolicy(): Omit<PathPolicy, 'workspaceDir'> { return { permissionMode: this.permissionMode, mode: this.config.pathMode || 'workspace', roots: this.config.selectedRoots }; }
+  private pathPolicy(): Omit<PathPolicy, 'workspaceDir'> { return { permissionMode: this.permissionMode, mode: this.config.pathMode || 'workspace', roots: this.config.selectedRoots, readOnlyRoots: this.skillReadRoots }; }
   isParallelSafe(name: string): boolean { return this.registry.get(name)?.parallelSafe === true; }
   definitions(): AgentToolDefinition[] { return this.registry.list().map(({ execute: _execute, risk: _risk, parallelSafe: _parallelSafe, cancellable: _cancellable, requiresApproval: _approval, timeoutMs: _timeout, filesystemAccess: _fs, networkAccess: _net, ...definition }) => definition); }
   async execute(name: string, args: Record<string, unknown>, context: ToolExecutionContext): Promise<ToolExecutionResult> {
@@ -265,8 +267,18 @@ export class ToolRuntime {
         }
         if (definition.name === 'web_search') return this.webSearch.search(String(args.query || ''), Number(args.limit) || 8, Number(args.recency_days) || undefined, context.signal);
         if (definition.name === 'browser_fetch') return this.browser.fetch(String(args.url || ''), Number(args.max_length) || 25000, context.signal);
-        if (definition.name === 'memory_write') return this.memory.writeMemory(String(args.content || ''));
-        if (definition.name === 'memory_get') return this.memory.getMemory(String(args.keywords || ''), Number(args.limit) || 20);
+        if (definition.name === 'memory_write') return this.memory.writeMemory(String(args.content || ''), {
+          operation: args.operation as 'save' | 'forget' | undefined,
+          factId: args.fact_id as string | undefined,
+          expectedRevision: args.expected_revision as number | undefined,
+          key: args.key as string | undefined,
+          kind: args.kind as 'fact' | 'preference' | 'procedure' | 'lesson' | undefined,
+          aliases: args.aliases as string[] | undefined,
+          sourceQuote: args.source_quote as string | undefined,
+          sessionId: context.sessionId,
+          messageId: context.toolCallId,
+        });
+        if (definition.name === 'memory_get') return this.memory.getMemory(String(args.keywords || ''), args.limit as number | undefined);
         if (definition.name === 'grep') return this.search.grep(args, this.config.workspaceDir, this.pathPolicy(), context.signal);
         if (definition.name === 'glob') return this.search.glob(args, this.config.workspaceDir, this.pathPolicy(), context.signal);
         if (definition.name === 'shell_session') return this.config.shellSessions!.execute(String(args.action || 'list'), args, context.sessionId, context.signal, context.workspaceDir);
@@ -274,7 +286,7 @@ export class ToolRuntime {
         if (definition.name === 'job_output') return this.jobOutput(args, context.sessionId);
         if (definition.name === 'goal') return this.goal(args, context.sessionId);
         if (definition.name === 'file_stat') return this.files.stat(String(args.path || ''), this.config.workspaceDir);
-        const filePath = String(args.path || ''); const resolved = await this.sandbox.resolve(filePath, { ...this.pathPolicy(), workspaceDir: this.config.workspaceDir, allowMissing: definition.name === 'file_write' });
+        const filePath = String(args.path || ''); const resolved = await this.sandbox.resolve(filePath, { ...this.pathPolicy(), workspaceDir: this.config.workspaceDir, allowMissing: definition.name === 'file_write', writable: definition.name !== 'file_read' });
         if (definition.name === 'file_read') { const result = await this.files.readFile(resolved.path, this.config.workspaceDir, { offset: args.offset ? Number(args.offset) : undefined, lines: args.lines ? Number(args.lines) : undefined, maxLength: args.max_length ? Number(args.max_length) : undefined, direction: args.direction as 'head' | 'tail' | undefined }); if (result.success) onSkillRead?.(resolved.path); return result; }
         if (definition.name === 'file_write') { const result = await this.files.writeFile(resolved.path, String(args.content || ''), this.config.workspaceDir, { append: args.append === true, createDirs: args.create_dirs === true }, context.signal); if (result.success) onSkillWrite?.(resolved.path); return result; }
         if (definition.name === 'file_edit') { const result = await this.files.editFile(resolved.path, String(args.old_string || ''), String(args.new_string || ''), this.config.workspaceDir, args.replace_all === true, context.signal); if (result.success) onSkillWrite?.(resolved.path); return result; }

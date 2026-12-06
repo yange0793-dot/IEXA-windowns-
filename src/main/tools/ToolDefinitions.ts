@@ -384,7 +384,7 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
     tools.push({
       name: 'memory_write',
       description:
-        'Write a memory entry to persistent storage. Memories persist across all sessions. Each entry is prepended with a timestamp. Save: user preferences, recurring patterns, key facts, project conventions, reusable knowledge.',
+        'Save, correct or forget persistent facts across sessions. Save user preferences, recurring patterns, key facts, project conventions and reusable knowledge. Correct a fact using its fact_id and current expected_revision from memory_get. Forget using operation=forget with the same pair. Source quotes supplied here are manual notes, not verified user evidence. SOUL personality instructions are not memories.',
       parameters: {
         tool_title: {
           type: 'string',
@@ -394,17 +394,45 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
         content: {
           type: 'string',
           description:
-            'The memory content to write. Use concise Markdown with a short heading (## Topic) and context about what was done/learned.',
+            'Nonempty latest fact to save, optionally using concise Markdown. Required for operation=save (the default); omitted for forget.',
+        },
+        operation: {
+          type: 'string', enumValues: ['save', 'forget'],
+          description: 'Save or correct a fact (default: save), or persist a forgotten tombstone (forget).',
+        },
+        fact_id: {
+          type: 'string',
+          description: 'Existing fact ID to correct or forget. Must be paired with expected_revision.',
+        },
+        expected_revision: {
+          type: 'integer',
+          description: 'Exact positive current revision from memory_get. Must be paired with fact_id; stale revisions fail without changing the fact.',
+        },
+        key: {
+          type: 'string',
+          description: 'Stable topic key for the fact; reuse the key when its current value changes.',
+        },
+        kind: {
+          type: 'string', enumValues: ['fact', 'preference', 'procedure', 'lesson'],
+          description: 'Kind of knowledge being saved.',
+        },
+        aliases: {
+          type: 'array', items: { type: 'string', description: 'An alternate search term for this fact.' },
+          description: 'Alternate names or search terms for the fact.',
+        },
+        source_quote: {
+          type: 'string',
+          description: 'Optional source note. Stored as role=manual with this tool call pointer; never treated as a verified user quote.',
         },
       },
-      required: ['tool_title', 'content'],
-      propertyOrdering: ['tool_title', 'content'],
+      required: ['tool_title'],
+      propertyOrdering: ['tool_title', 'operation', 'content', 'fact_id', 'expected_revision', 'key', 'kind', 'aliases', 'source_quote'],
     });
 
     tools.push({
       name: 'memory_get',
       description:
-        'Retrieve memories from persistent storage. Supports keyword-based fuzzy search. Returns matching entries with context.',
+        'Retrieve relevant latest active facts from persistent storage, including IDs, revisions, content and source pointers. Corrected old values and forgotten facts are excluded. SOUL personality instructions are not memories.',
       parameters: {
         tool_title: {
           type: 'string',
@@ -414,11 +442,11 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
         keywords: {
           type: 'string',
           description:
-            "Space-separated keywords for matching (e.g. 'python preference'). Leave empty to return recent memories.",
+            "Space-separated keywords for matching (e.g. 'python preference'). Leave empty to return all active facts.",
         },
         limit: {
-          type: 'integer', minimum: 1, maximum: 50,
-          description: 'Maximum number of results to return (default: 20, max: 50).',
+          type: 'integer', minimum: 1,
+          description: 'Optional maximum number of results. Omit to return all relevant latest facts without a fixed count limit.',
         },
       },
       required: ['tool_title'],

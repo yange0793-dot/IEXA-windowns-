@@ -16,6 +16,7 @@ export interface WebDAVRoutesContext {
   listConflicts(workspaceDir: string): unknown[];
   previewConflict(workspaceDir: string, id: string): unknown | null;
   resolveConflict(config: WebDAVConfig, workspaceDir: string, id: string, resolution: 'local' | 'remote' | 'merge', content?: string): Promise<unknown | null>;
+  automaticStatus?(): { running: boolean; pending: boolean; lastCompletedAt?: number; lastError?: string };
 }
 
 export async function handleWebDAVRoute(req: http.IncomingMessage, res: http.ServerResponse, url: URL, context: WebDAVRoutesContext): Promise<boolean> {
@@ -57,7 +58,8 @@ export async function handleWebDAVRoute(req: http.IncomingMessage, res: http.Ser
   }
   if (url.pathname === '/api/webdav/status' && req.method === 'GET') {
     const config = context.loadConfig();
-    jsonReply(res, 200, { configured: !!config.url, enabled: config.enabled, autoSync: config.autoSync, lastSync: config.lastSync });
+    jsonReply(res, 200, { configured: !!config.url, enabled: config.enabled, autoSync: config.autoSync, lastSync: config.lastSync,
+      ...(context.automaticStatus ? { automatic: context.automaticStatus() } : {}) });
     return true;
   }
   if (url.pathname === '/api/webdav/conflicts' && req.method === 'GET') {

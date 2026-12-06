@@ -192,6 +192,8 @@ export class AgentLoop {
   private callbacks: AgentLoopCallbacks | null = null;
   /** Durable per-session anchors supplied by the server after rehydration. */
   private sessionContext = '';
+  /** Current recall belongs only to provider requests, never durable history. */
+  private recalledMemory = '';
   /** Memory log handed to natural chat; its only app-supplied input. */
   private naturalMemory = '';
   /**
@@ -421,6 +423,10 @@ export class AgentLoop {
   setSessionContext(context: string | null | undefined, placement: 'message' | 'system' = 'message'): void {
     this.sessionContext = typeof context === 'string' ? context.trim() : '';
     this.sessionContextPlacement = placement === 'system' ? 'system' : 'message';
+  }
+
+  setRecalledMemory(memory: string | null | undefined): void {
+    this.recalledMemory = typeof memory === 'string' ? memory.trim() : '';
   }
 
   /**
@@ -811,6 +817,16 @@ export class AgentLoop {
       // toolUse → toolResult → user, never a splice inside a step.
       this.drainPendingSteers();
       const messages = [...this.agentHistory];
+      if (this.config.naturalChat !== true && this.recalledMemory) {
+        // Keep recall on a request copy; history and tool-result messages retain
+        // their original contents and provider protocol structure.
+        for (let index = messages.length - 1; index >= 0; index--) {
+          const message = messages[index];
+          if (message.role !== 'user' || message.parts.some(part => part.type === 'toolResult')) continue;
+          messages[index] = { ...message, parts: [{ type: 'text', text: this.recalledMemory }, ...message.parts] };
+          break;
+        }
+      }
 
       // A steer aborts only this completion, never the turn: the text already
       // said is kept, the partial answer is not executed, and the next loop

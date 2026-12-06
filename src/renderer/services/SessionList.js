@@ -882,14 +882,15 @@ async function createSession() {
     // 伴侣聊天原本也走这条路，只是带上 natural 标记。现在小楠模式在上面就返回了，
     // 这个分支只为防御未来有人绕过守卫——留着比删掉安全，代价是三行。
     const naturalMode = window.IexaNaturalChat?.currentChatMode?.() === 'natural';
-    const resp = await fetch(`${API_BASE}/api/sessions`, naturalMode
-      ? {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ natural: true }),
-      }
-      : { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}) });
+    // Use this window's conversation, not a server-wide active-session pointer
+    // which another tab/device may have moved. The server copies only settings.
+    const sourceSessionId = currentSessionId || undefined;
+    await thinkingLevelSaveQueue;
+    const resp = await fetch(`${API_BASE}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceSessionId, ...(naturalMode ? { natural: true } : {}) }),
+    });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || '创建会话失败');
     if (data.session) {

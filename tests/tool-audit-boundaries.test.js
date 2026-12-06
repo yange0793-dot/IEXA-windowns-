@@ -142,28 +142,37 @@ test('desktop transport timeout survives the managed control wrapper', async () 
   assert.match(result.output, /fixture transport timed out/);
 });
 
-test('native agent discovery is published even when renderer cookie initialization stalls', async () => {
+test('native agent discovery is published only after renderer cookie initialization succeeds', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../electron-entry.js'), 'utf8');
   const ts = require('typescript');
   const tree = ts.createSourceFile('entry.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  const fn = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'startBackendServer');
-  assert.ok(fn);
+  const startup = ['setDesktopSessionCookie', 'startBackendServer'].map(name => {
+    const fn = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    assert.ok(fn, name + ' is present in the desktop entry');
+    return fn.getText(tree);
+  }).join('\n');
   let published = false, cookieStarted = false, release;
   const cookie = new Promise(resolve => { release = resolve; });
   const server = {};
   const context = vm.createContext({
-    __dirname: '/', path, PORT: 12345, LOOPBACK_HOST: '127.0.0.1', console: { log() {}, warn() {}, error() {} }, app: {},
+    __dirname: '/', path, PORT: 12345, LOOPBACK_HOST: '127.0.0.1', server: null,
+    console: { log() {}, warn() {}, error() {} }, app: {}, setTimeout, clearTimeout,
     workspaceFile: name => '/fixture/' + name,
     session: { defaultSession: { cookies: { set: () => { cookieStarted = true; return cookie; } } } },
     require: name => name.includes('local-agent-endpoint') ? { publishAgentEndpoint: () => { published = true; } } : {
       startServer: async () => server, getServerCredentials: () => ({ token: 'fixture', cookieName: 'cookie' }),
     },
   });
-  vm.runInContext('let server;\n' + fn.getText(tree), context);
+  vm.runInContext(startup, context);
   const pending = context.startBackendServer();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(cookieStarted, true);
+  try {
+    await Promise.resolve();
+    assert.equal(cookieStarted, true);
+    assert.equal(context.server, server, 'shutdown owns the server while authentication is pending');
+    assert.equal(published, false, 'discovery waits for desktop authentication');
+  } finally {
+    release();
+    await pending;
+  }
   assert.equal(published, true);
-  release();
-  await pending;
 });

@@ -2224,6 +2224,9 @@ async function runChatTurn(message, displayText, attachments, opts) {
   document.querySelectorAll('.error-message').forEach(function (el) { el.remove(); });
 
   try {
+    // A quick send after changing the reasoning slider must use the value
+    // already shown in the composer, not a still-pending settings request.
+    await thinkingLevelSaveQueue;
     const preparedAttachments = await prepareAttachmentsForChat(attachments, sessionId);
     if (turnController.signal.aborted) return;
     // Publish the latest buffer and selection before the backend assembles

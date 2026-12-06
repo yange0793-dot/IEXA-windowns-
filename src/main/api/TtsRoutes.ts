@@ -27,6 +27,7 @@ export const DEFAULT_TTS_VOICE = 'zh-CN-YunyangNeural';
 const DEFAULT_RATE = '-4%';
 const MAX_CHARS = 20000;
 const SPAWN_TIMEOUT_MS = 90_000;
+const READINESS_TIMEOUT_MS = 5000;
 
 /**
  * `edge_tts` stops at 600 s of audio — 3,600,000 bytes, measured by calling the
@@ -141,56 +142,80 @@ export function stripForSpeech(markdown: string): string {
   return text.trim();
 }
 
-function pythonCandidates(): string[][] {
-  const override = process.env.IEXA_TTS_PYTHON;
+function pythonCandidates(workspaceDir: string): string[][] {
+  const override = process.env.IEXA_TTS_PYTHON?.trim();
   if (override) return [[override]];
-  return [['python'], ['py', '-3']];
+  const local = path.join(workspaceDir, 'integrations', 'tts', '.venv', 'bin', 'python3');
+  const defaults = process.platform === 'win32'
+    ? [['python'], ['py', '-3'], ['python3']]
+    : [['python3'], ['python'], ['py', '-3']];
+  return fs.existsSync(local) ? [[local], ...defaults] : defaults;
 }
 
-/** Run one synthesis. Resolves with the produced file path. */
-function synthesize(textFile: string, outFile: string, voice: string, rate: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const attempts = pythonCandidates();
-    let index = 0;
+type TtsReadiness = { ready: true; python: string; args: string[] }
+  | { ready: false; error: string };
 
-    const run = () => {
-      const [exe, ...prefix] = attempts[index];
-      const args = [...prefix, '-m', 'edge_tts', '-f', textFile, '-v', voice, '--rate', rate,
-        '--no-progress', '--write-media', outFile];
-      const child = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+function checkPython(command: string[]): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    try {
+      const [exe, ...prefix] = command;
+      const child = spawn(exe, [...prefix, '-B', '-c', 'import edge_tts'], {
+        windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+      });
       let stderr = '';
       let settled = false;
-      const finish = (error?: Error) => {
+      const finish = (error?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (error) reject(error); else resolve();
+        resolve(error);
       };
       const timer = setTimeout(() => {
+        finish('edge-tts 依赖检查超时');
         try { child.kill(); } catch { /* already gone */ }
-        finish(new Error('语音合成超时'));
-      }, SPAWN_TIMEOUT_MS);
+      }, READINESS_TIMEOUT_MS);
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2048); });
+      child.on('error', (error) => finish(error.message));
+      child.on('close', (code) => finish(code === 0 ? undefined : stderr.trim() || `依赖检查退出码 ${code}`));
+    } catch (error) { resolve((error as Error).message); }
+  });
+}
 
-      child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.on('error', (error) => {
-        // "not found" means this interpreter does not exist; try the next one.
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && index + 1 < attempts.length) {
-          index += 1;
-          settled = true;
-          clearTimeout(timer);
-          run();
-          return;
-        }
-        finish(error);
-      });
-      child.on('close', (code) => {
-        if (code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 512) return finish();
-        const detail = stderr.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 200);
-        finish(new Error(detail || `edge-tts 退出码 ${code}`));
-      });
+async function readTtsReadiness(workspaceDir: string): Promise<TtsReadiness> {
+  const errors: string[] = [];
+  for (const command of pythonCandidates(workspaceDir)) {
+    const error = await checkPython(command);
+    if (!error) return { ready: true, python: command[0], args: command.slice(1) };
+    errors.push(`${command.join(' ')}: ${error}`);
+  }
+  return { ready: false, error: errors.join('\n') };
+}
+
+/** Run one synthesis with the same interpreter that passed the import check. */
+function synthesize(textFile: string, outFile: string, voice: string, rate: string, python: string, prefix: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const args = [...prefix, '-m', 'edge_tts', '-f', textFile, '-v', voice, '--rate', rate,
+      '--no-progress', '--write-media', outFile];
+    const child = spawn(python, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve();
     };
-
-    run();
+    const timer = setTimeout(() => {
+      finish(new Error('语音合成超时'));
+      try { child.kill(); } catch { /* already gone */ }
+    }, SPAWN_TIMEOUT_MS);
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2048); });
+    child.on('error', (error) => finish(error));
+    child.on('close', (code) => {
+      if (code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 512) return finish();
+      const detail = stderr.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 200);
+      finish(new Error(detail || `edge-tts 退出码 ${code}`));
+    });
   });
 }
 
@@ -210,7 +235,8 @@ export async function handleTtsRoute(
   const cacheDir = path.join(ctx.workspaceDir, '.iexa-tts');
 
   if (url.pathname === '/api/tts/voices' && req.method === 'GET') {
-    reply(res, 200, { voices: [...VOICES], defaultVoice: DEFAULT_TTS_VOICE, rate: DEFAULT_RATE });
+    const readiness = await readTtsReadiness(ctx.workspaceDir);
+    reply(res, 200, { voices: [...VOICES], defaultVoice: DEFAULT_TTS_VOICE, rate: DEFAULT_RATE, readiness });
     return true;
   }
 
@@ -257,6 +283,8 @@ export async function handleTtsRoute(
     }
 
     const job = queue.then(async () => {
+      const readiness = await readTtsReadiness(ctx.workspaceDir);
+      if (!readiness.ready) throw new Error(`edge-tts 尚未就绪：${readiness.error}`);
       fs.mkdirSync(cacheDir, { recursive: true });
       // Three at a time: each call pays a Python start plus a websocket leg, and
       // the service tolerates a short burst without throttling.
@@ -266,7 +294,7 @@ export async function handleTtsRoute(
           const textFile = path.join(cacheDir, `${path.basename(segment.file, '.mp3')}.txt`);
           fs.writeFileSync(textFile, segment.text, 'utf8');
           try {
-            await synthesize(textFile, segment.file, voice, DEFAULT_RATE);
+            await synthesize(textFile, segment.file, voice, DEFAULT_RATE, readiness.python, readiness.args);
           } finally {
             try { fs.unlinkSync(textFile); } catch { /* already removed */ }
           }

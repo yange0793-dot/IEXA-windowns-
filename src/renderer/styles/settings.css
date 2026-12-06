@@ -705,6 +705,28 @@ body[data-chat-mode="natural"] #permissionModeWrap { display: none; }
   color: var(--text-secondary);
 }
 
+.model-selector-account-entry {
+  margin-bottom: 4px;
+  box-shadow: 0 1px 0 var(--border);
+}
+
+.model-selector-account-note,
+.model-selector-feedback {
+  margin: 0;
+  padding: 7px 10px;
+  color: var(--text-secondary);
+  font-size: calc(.72rem * var(--ui-font-scale, 1));
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.model-selector-account-note { padding-top: 4px; }
+.model-selector-feedback { flex: 0 0 auto; border-top: 1px solid var(--border); }
+.model-selector-feedback[hidden] { display: none; }
+.model-selector-feedback.is-error { color: var(--danger, #c34848); }
+.model-selector-account-sync { color: var(--accent); }
+.model-selector-account-sync[data-busy="true"] { color: var(--text-muted); cursor: progress; }
+
 .model-selector-list {
   display: flex;
   min-height: 0;

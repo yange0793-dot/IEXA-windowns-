@@ -37,11 +37,16 @@ export class AgentRuntime {
   private activeRun = false;
   private readonly subAgents?: SubAgentManager;
   private permissionMode: PermissionMode;
+  private readonly dynamicTools = new Map<string, Parameters<ToolRuntime['registerDynamicTool']>>();
+  private readonly inheritedDynamicToolNames = new Set<string>();
+  private readonly childRuntimes = new Map<string, AgentRuntime>();
+  private dynamicToolParent?: () => AgentRuntime | undefined;
+  private advertisedToolNames = new Set<string>();
   constructor(private readonly config: AgentRuntimeConfig) {
     this.permissionMode = config.permissionMode || 'risk';    this.costs = new CostTracker(config.provider.name, config.provider.model);
     this.budget = new BudgetManager(config.budget);
     this.traceStore = config.traceDir ? new TraceStore(config.traceDir) : undefined;
-    this.tools = new ToolRuntime({ workspaceDir: config.workspaceDir, memoryDir: config.memoryDir, memoryEnabled: config.memoryEnabled, auditDir: config.auditDir, permissionResolver: config.permissionResolver, permissionMode: config.permissionMode, budget: this.budget, desktopCaptureFrames: config.desktopCaptureFrames, questionResolver: config.questionResolver, hooks: config.hooks, shellSessions: config.shellSessions, jobBridge: config.jobBridge, goalStore: config.goalStore, bots: config.bots, scheduledTasks: config.scheduledTasks });
+    this.tools = new ToolRuntime({ workspaceDir: config.workspaceDir, skillsDir: config.skillsDir, memoryDir: config.memoryDir, memoryEnabled: config.memoryEnabled, auditDir: config.auditDir, permissionResolver: config.permissionResolver, permissionMode: config.permissionMode, budget: this.budget, desktopCaptureFrames: config.desktopCaptureFrames, questionResolver: config.questionResolver, hooks: config.hooks, shellSessions: config.shellSessions, jobBridge: config.jobBridge, goalStore: config.goalStore, bots: config.bots, scheduledTasks: config.scheduledTasks });
     this.tools.registerDefaults(config.onSkillRead, config.onSkillWrite);
     this.loop = new AgentLoop({ ...config, sessionId: config.sessionId, toolRuntime: this.tools, getAbortSignal: () => this.cancellation.signal(config.sessionId) });
     this.subAgents = config.subAgentTree || (config.subAgentDir ? new SubAgentManager({
@@ -50,7 +55,7 @@ export class AgentRuntime {
       onUsage: config.onSubAgentUsage,
       factory: (record, manager) => {
         if (record.model !== config.provider.model) throw new Error('子代理原模型与当前模型不同；请切回原模型后继续，避免静默替换。');
-        return new AgentRuntime({ ...config, sessionId: record.id, subAgentTree: manager, workspaceDir: record.workspaceDir,
+        const child = new AgentRuntime({ ...config, sessionId: record.id, subAgentTree: manager, workspaceDir: record.workspaceDir,
         jobBridge: manager.jobBridge(record.id),
         subAgentDir: undefined, permissionMode: this.permissionMode,
         permissionResolver: config.permissionResolver ? request => config.permissionResolver!({ ...request,
@@ -58,6 +63,10 @@ export class AgentRuntime {
         questionResolver: config.questionResolver ? request => config.questionResolver!({ ...request,
           sessionId: config.sessionId, toolCallId: `${record.id}:${request.toolCallId || ''}` }) : undefined,
         });
+        child.dynamicToolParent = () => record.parentId === config.sessionId ? this : this.childRuntimes.get(record.parentId);
+        this.childRuntimes.set(record.id, child);
+        child.syncInheritedDynamicTools();
+        return child;
       },
     }) : undefined);
     for (const definition of this.subAgents?.definitions(config.sessionId) || []) this.tools.registry.register(definition);
@@ -66,10 +75,11 @@ export class AgentRuntime {
   async initialize(): Promise<void> { await this.tools.initialize(); await this.loop.initialize(); }
   async run(request: AgentRequest, options: { continueTurn?: boolean } = {}): Promise<void> {
     if (this.activeRun) throw new Error('This session already has a running or cancelling turn.');
-    if (this.config.allowedToolNames) {
-      const allowed = new Set(this.config.allowedToolNames);
-      request = { ...request, tools: request.tools.filter(tool => allowed.has(tool.name)) };
-    }
+    const inherited = this.syncInheritedDynamicTools();
+    const allowed = this.config.allowedToolNames ? new Set(this.config.allowedToolNames) : undefined;
+    request = { ...request, tools: request.tools.filter(tool => (!allowed || allowed.has(tool.name)) &&
+      (!this.inheritedDynamicToolNames.has(tool.name) || inherited.has(tool.name))) };
+    this.advertisedToolNames = new Set(request.tools.map(tool => tool.name));
     this.tools.beginRun(request.tools.map((tool) => tool.name)); const runSignal = this.cancellation.begin(this.config.sessionId); this.traceOffset = this.trace.cursor(); this.trace.event('run_started', { sessionId: this.config.sessionId }); this.metrics.increment('runs_started'); this.state = { ...this.state, status: 'running', turn: 0, toolCalls: 0, startedAt: Date.now(), updatedAt: Date.now(), budget: this.budget.snapshot() };
     let terminal: (() => void) | undefined;
     const callbacks: AgentLoopCallbacks = { ...request.callbacks,
@@ -163,11 +173,39 @@ export class AgentRuntime {
   getObservability(): { metrics: Record<string, number>; cost: ReturnType<CostTracker['snapshot']>; trace: ReturnType<Trace['snapshot']> } { return { metrics: this.metrics.snapshot(), cost: this.costs.snapshot(), trace: this.trace.snapshot() }; }
   getHistoryLength(): number { return this.loop.getHistoryLength(); }
   scrubAssistantText(scrub: (text: string) => string): void { this.loop.scrubAssistantText(scrub); }
-  toolDefinitions(): AgentToolDefinition[] { return this.tools.definitions(); }
-  registerDynamicTool(...args: Parameters<ToolRuntime['registerDynamicTool']>): void { this.tools.registerDynamicTool(...args); }
+  toolDefinitions(): AgentToolDefinition[] {
+    const inherited = this.syncInheritedDynamicTools();
+    return this.tools.definitions().filter(tool => !this.inheritedDynamicToolNames.has(tool.name) || inherited.has(tool.name));
+  }
+  registerDynamicTool(...args: Parameters<ToolRuntime['registerDynamicTool']>): void {
+    if (this.tools.registry.has(args[0].name)) return;
+    this.tools.registerDynamicTool(...args);
+    this.dynamicTools.set(args[0].name, [{ ...args[0] }, args[1], args[2] ? { ...args[2] } : undefined]);
+  }
+  private advertisedDynamicTools(): Map<string, Parameters<ToolRuntime['registerDynamicTool']>> {
+    const inherited = this.syncInheritedDynamicTools();
+    const allowed = this.config.allowedToolNames;
+    return new Map([...this.dynamicTools].filter(([name]) => this.advertisedToolNames.has(name) &&
+      (!allowed || allowed.includes(name)) && (!this.inheritedDynamicToolNames.has(name) || inherited.has(name))));
+  }
+  private syncInheritedDynamicTools(): Set<string> {
+    const bindings = this.dynamicToolParent?.()?.advertisedDynamicTools();
+    for (const [name, [definition, , options]] of bindings || []) {
+      if (this.tools.registry.has(name)) continue;
+      this.registerDynamicTool(definition, async (args, context) => {
+        // A parent can lose a tool while a child is running or awaiting approval.
+        const current = this.dynamicToolParent?.()?.advertisedDynamicTools().get(name);
+        if (!current) return { success: false, output: `Tool ${name} is no longer available from the parent.` };
+        return current[1](args, context);
+      }, options);
+      this.inheritedDynamicToolNames.add(name);
+    }
+    return new Set(bindings?.keys());
+  }
   grantPermission(toolName: string): void { this.tools.grantPermission(this.config.sessionId, toolName); }
   setPermissionMode(mode: PermissionMode): void { this.permissionMode = mode; this.tools.setPermissionMode(mode); if (!this.config.subAgentTree) this.subAgents?.setPermissionMode(mode); }
   setSessionContext(value: string | null | undefined, placement?: 'message' | 'system'): void { this.loop.setSessionContext(value, placement); }
+  setRecalledMemory(value: string | null | undefined): void { this.loop.setRecalledMemory(value); }
   setNaturalMemory(value: string | null | undefined): void { this.loop.setNaturalMemory(value); }
   setCompactorSummary(value: string | null | undefined): void { this.loop.setCompactorSummary(value); }
   restoreContextUsage(usedTokens: number): void { this.loop.restoreContextUsage(usedTokens); }

@@ -22,6 +22,7 @@ fs.writeFileSync(path.join(workspace, '.iexa-scheduled-tasks.json'), JSON.string
 process.env.IEXA_WORKSPACE = workspace;
 process.env.IEXA_SCHEDULER_TICK_MS = '100';
 
+const restoreSecrets = require('./helpers/protected-settings.cjs')(directory);
 const backend = require('../dist/main/server');
 let server, upstream, endpoint, token;
 const prompts = [];
@@ -66,6 +67,7 @@ test.before(async () => {
 
 test.after(async () => {
   for (const target of [server, upstream]) if (target) { target.closeAllConnections(); await new Promise((r) => target.close(r)); }
+  restoreSecrets();
   delete process.env.IEXA_SCHEDULER_TICK_MS;
   fs.rmSync(directory, { recursive: true, force: true });
 });

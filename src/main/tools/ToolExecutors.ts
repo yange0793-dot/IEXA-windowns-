@@ -283,14 +283,14 @@ export class FileTools {
     return bytes;
   }
 
-  private resolvePath(filePath: string, workspaceDir: string, allowMissing = false): string {
+  private resolvePath(filePath: string, workspaceDir: string, allowMissing = false, writable = true): string {
     const policy = typeof this.pathPolicy === 'function' ? this.pathPolicy() : this.pathPolicy;
-    return new PathSandbox().resolveSync(filePath, { ...policy, workspaceDir, allowMissing }).path;
+    return new PathSandbox().resolveSync(filePath, { ...policy, workspaceDir, allowMissing, writable }).path;
   }
 
   async stat(filePath: string, workspaceDir: string): Promise<ToolExecutionResult> {
     try {
-      const resolved = this.resolvePath(filePath, workspaceDir, true);
+      const resolved = this.resolvePath(filePath, workspaceDir, true, false);
       let info;
       try { info = await fs.stat(resolved); }
       catch (error) {
@@ -309,11 +309,11 @@ export class FileTools {
     options: { offset?: number; lines?: number; maxLength?: number; direction?: 'head' | 'tail' } = {}
   ): Promise<ToolExecutionResult> {
     try {
-      const resolvedPath = this.resolvePath(filePath, workspaceDir);
+      const resolvedPath = this.resolvePath(filePath, workspaceDir, false, false);
       const stat = await fs.stat(resolvedPath);
       if (!stat.isFile()) return { output: `Error: not a file: ${filePath}`, success: false };
 
-      this.resolvePath(resolvedPath, workspaceDir);
+      this.resolvePath(resolvedPath, workspaceDir, false, false);
       const probeHandle = await fs.open(resolvedPath, 'r');
       const probe = Buffer.alloc(4096);
       let probeLength = 0;
@@ -344,7 +344,7 @@ export class FileTools {
       let omittedByLineLimit = false;
       let omittedByCharLimit = false;
 
-      this.resolvePath(resolvedPath, workspaceDir);
+      this.resolvePath(resolvedPath, workspaceDir, false, false);
       const rawInput = createReadStream(resolvedPath, { start: format.bom.length });
       const input = rawInput.pipe(iconv.decodeStream(format.encoding));
       const lineReader = readline.createInterface({ input, crlfDelay: Infinity });
@@ -551,15 +551,29 @@ export class FileTools {
 // Memory Tools
 // =============================================================================
 
+import { ManagedMemoryStore, type MemoryFact } from '../memory/ManagedMemoryStore';
+
+export interface MemoryWriteOptions {
+  key?: string;
+  kind?: MemoryFact['kind'];
+  aliases?: string[];
+  factId?: string;
+  expectedRevision?: number;
+  sessionId?: string;
+  messageId?: string;
+  sourceQuote?: string;
+  operation?: 'save' | 'forget';
+}
+
 export class MemoryTools {
   private readonly memoryDir: string;
-  private readonly retriever: MemoryRetriever;
+  private readonly store: ManagedMemoryStore;
   private writeQueue: Promise<void> = Promise.resolve();
   private canonicalRoot?: string;
 
   constructor(memoryDir: string) {
     this.memoryDir = path.resolve(memoryDir);
-    this.retriever = new MemoryRetriever(this.memoryDir);
+    this.store = new ManagedMemoryStore(this.memoryDir);
   }
 
   private async verifyRoot(): Promise<string> {
@@ -594,11 +608,54 @@ export class MemoryTools {
     await this.verifyMemoryFiles(root);
   }
 
-  async writeMemory(content: string): Promise<ToolExecutionResult> {
+  private async prepareStore(): Promise<string> {
+    const root = await this.verifyRoot();
+    await this.verifyMemoryFiles(root);
+    await this.store.initialize();
+    await this.store.importLegacy();
+    return root;
+  }
+
+  async writeMemory(content: string = '', options: MemoryWriteOptions = {}): Promise<ToolExecutionResult> {
     return this.withWriteLock(async () => {
       try {
-        const root = await this.verifyRoot();
-        await this.verifyMemoryFiles(root);
+        const operation = options.operation ?? 'save';
+        if (operation !== 'save' && operation !== 'forget') throw new Error('operation must be save or forget.');
+        const hasFactId = options.factId !== undefined;
+        const hasRevision = options.expectedRevision !== undefined;
+        if (hasFactId !== hasRevision) throw new Error('fact_id and expected_revision must be supplied together.');
+        if (hasFactId && !options.factId?.trim()) throw new Error('fact_id must not be empty.');
+        if (hasRevision && (!Number.isSafeInteger(options.expectedRevision) || options.expectedRevision! < 1)) {
+          throw new Error('expected_revision must be a positive safe integer.');
+        }
+        if (operation === 'forget' && !hasFactId) throw new Error('forget requires fact_id and expected_revision.');
+        const text = typeof content === 'string' ? content.trim() : '';
+        if (operation === 'save' && !text) throw new Error('content must not be empty when saving a memory.');
+        const root = await this.prepareStore();
+        if (operation === 'forget') {
+          const fact = await this.store.forget(options.factId!, options.expectedRevision);
+          return {
+            output: `Memory forgotten\nid: ${fact.id}\nrevision: ${fact.revision}`,
+            success: true,
+            metadata: { operation, id: fact.id, revision: fact.revision, fact },
+          };
+        }
+        const { fact, created, changed } = await this.store.upsert({
+          content: text,
+          key: options.key,
+          kind: options.kind,
+          aliases: options.aliases,
+          replacesId: options.factId,
+          expectedRevision: options.expectedRevision,
+          automatic: false,
+          sources: [{
+            sessionId: options.sessionId || 'manual',
+            messageId: options.messageId || 'manual',
+            role: 'manual',
+            quote: options.sourceQuote?.trim() || text,
+            createdAt: Date.now(),
+          }],
+        });
         // 本地时间，不是 UTC。
         //
         // 原来用的是 toISOString()，它永远返回 UTC：北京时间凌晨 0 点写的记忆，
@@ -612,7 +669,7 @@ export class MemoryTools {
         const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
         const timestamp = `${today} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
         const filePath = path.join(root, `${today}.md`);
-        const entry = `\n### ${timestamp}\n${content}\n`;
+        const entry = `\n### ${timestamp}\n${text}\n`;
         let exists = false;
         try {
           const stat = await fs.lstat(filePath);
@@ -627,7 +684,11 @@ export class MemoryTools {
         const stat = await fs.lstat(filePath);
         if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Memory log must be a regular file.');
         await fs.appendFile(filePath, entry, { encoding: 'utf8', flag: 'a' });
-        return { output: `Memory saved to ${today}.md`, success: true };
+        return {
+          output: `Memory saved to ${today}.md\nid: ${fact.id}\nrevision: ${fact.revision}\n${fact.content}`,
+          success: true,
+          metadata: { operation, id: fact.id, revision: fact.revision, fact, created, changed },
+        };
       } catch (err: unknown) {
         const error = err as Error;
         return { output: `Error writing memory: ${error.message}`, success: false };
@@ -635,23 +696,28 @@ export class MemoryTools {
     });
   }
 
-  async getMemory(keywords: string = '', limit: number = 20): Promise<ToolExecutionResult> {
+  async getMemory(keywords: string = '', limit?: number): Promise<ToolExecutionResult> {
     try {
-      const root = await this.verifyRoot();
-      await this.verifyMemoryFiles(root);
-      const results = await this.retriever.search(keywords, { limit });
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error('limit must be a positive safe integer.');
+      await this.prepareStore();
+      const results = await this.store.search(keywords, limit === undefined ? undefined : { limit });
       if (results.length === 0) {
         return {
           output: keywords
             ? `No memories found matching: ${keywords}`
             : 'No memories found. Start by saving memories with memory_write.',
           success: true,
+          metadata: { facts: [] },
         };
       }
 
       return {
-        output: results.map((result) => `### ${result.file}\n${result.content}`).join('\n---\n'),
+        output: results.map(({ fact }) => {
+          const pointers = fact.sources.map(({ sessionId, messageId, role, createdAt }) => ({ sessionId, messageId, role, createdAt }));
+          return `### ${fact.id} (revision ${fact.revision})\nKey: ${fact.key}\n${fact.content}\nSources: ${JSON.stringify(pointers)}`;
+        }).join('\n---\n'),
         success: true,
+        metadata: { facts: results.map(({ fact }) => fact) },
       };
     } catch (err: unknown) {
       const error = err as Error;

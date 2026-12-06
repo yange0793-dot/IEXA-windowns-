@@ -63,9 +63,9 @@ test('opening lists channels, then only the chosen channel models, without selec
   list().querySelector('[data-provider="omniai"]').click();
   assert.equal(w.document.getElementById('modelSelectorMenu').style.display, 'flex');
   assert.equal(w.document.getElementById('modelSelectorHeading').textContent, 'Omniai');
-  assert.equal(list().getAttribute('role'), 'listbox');
-  assert.deepEqual([...list().querySelectorAll('.model-selector-option-title')].map(el => el.textContent), ['gpt-6-astra', 'gpt-6.1-sol']);
-  assert.equal(list().querySelector('[aria-selected="true"]').dataset.id, 'omniai-sol');
+  assert.equal(list().getAttribute('role'), 'menu');
+  assert.deepEqual([...list().querySelectorAll('.model-selector-option-title')].map(el => el.textContent), ['API Key', 'gpt-6-astra', 'gpt-6.1-sol']);
+  assert.equal(list().querySelector('[aria-checked="true"]').dataset.id, 'omniai-sol');
   assert.equal(calls.some(call => call.method === 'PUT'), false, 'opening a channel must never change the conversation model');
   w.document.getElementById('modelSelectorBack').click();
   assert.equal(list().children.length, 5);
@@ -92,7 +92,7 @@ test('refresh preserves the channel and focus, and removing that channel returns
   refresh.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(w.document.getElementById('modelSelectorHeading').textContent, 'Omniai');
-  assert.equal(list().children.length, 2);
+  assert.equal(list().children.length, 3);
   assert.equal(w.document.activeElement, refresh);
   assert.equal(w.document.getElementById('modelSelectorMenu').style.display, 'flex');
   profiles.splice(0, 2);
@@ -128,7 +128,7 @@ test('provider highlighting follows the visible session and stays empty for an u
   w.picker.open(true);
   assert.equal(list().querySelector('.is-active').dataset.provider, 'casa');
   list().querySelector('[data-provider="casa"]').click();
-  assert.equal(list().querySelector('[aria-selected="true"]').dataset.id, 'casa');
+  assert.equal(list().querySelector('[aria-checked="true"]').dataset.id, 'casa');
   await w.picker.showSession('blank');
   assert.equal(list().querySelectorAll('.is-active').length, 0);
   assert.equal(w.document.getElementById('modelSelectorLabel').textContent, '请选择模型');

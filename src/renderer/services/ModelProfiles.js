@@ -25,6 +25,7 @@ let activeProfileId = '';
 
 async function fetchProfiles() {
   const resp = await fetch(`${API_BASE}/api/profiles`);
+  if (resp.ok === false) throw new Error(IexaI18n.t('model.refreshFailed'));
   const data = await resp.json();
   profilesCache = data.profiles || [];
   const uaInput = document.getElementById('profileEditorUserAgent');
@@ -42,6 +43,15 @@ async function fetchProfiles() {
 // ---- Thinking Level (iOS-style capsule) ----
 let modelSelectorProfiles = [];
 let modelSelectorProvider = '';
+let modelSelectorAccount = '';
+let modelSelectorAccountProfile = '';
+let modelSelectorAccountPage = false;
+let modelSelectorSessionId = '';
+let modelSelectorFeedback = null;
+let modelSelectorSelectionBusy = false;
+let modelSelectorSyncAttempted = false;
+let modelSelectorSyncBusy = false;
+let modelSelectorSyncFeedback = null;
 
 function normalizeThinkingLevel(v) {
   const id = String(v || '').toLowerCase();
@@ -258,6 +268,11 @@ function setModelMenuOpen(open) {
   if (!btn || !menu) return;
   if (open) {
     modelSelectorProvider = '';
+    modelSelectorAccount = '';
+    modelSelectorAccountProfile = '';
+    modelSelectorAccountPage = false;
+    modelSelectorFeedback = null;
+    modelSelectorSessionId = visibleSessionId;
     renderModelSelectorList();
   }
   menu.style.display = open ? 'flex' : 'none';
@@ -280,17 +295,194 @@ function modelSelectorGroups() {
   return [...groups.values()];
 }
 
+// Keep the established provider-name navigation. Routes inside that channel
+// still need their own identity: a matching model id or label is not proof of
+// the same upstream/protocol. Source ids and account ids are opaque metadata.
+function modelSelectorRouteKey(profile, includeModel = true) {
+  return JSON.stringify([
+    String(profile.provider || '').toLowerCase(),
+    String(profile.baseURL || '').trim(),
+    profile.apiMode || (profile.provider === 'anthropic' ? 'anthropic_messages' : 'chat_completions'),
+    profile.mixrouterProviderId || '',
+    ...(includeModel ? [profile.model] : []),
+  ]);
+}
+
+function modelSelectorRouteLabel(profile) {
+  const mode = profile.apiMode || (profile.provider === 'anthropic' ? 'anthropic_messages' : 'chat_completions');
+  const protocol = mode === 'responses' ? 'Responses' : mode === 'anthropic_messages' ? 'Messages' : 'Chat';
+  let endpoint = IexaI18n.t('model.defaultEndpoint');
+  if (profile.baseURL) {
+    // Never reflect URL userinfo/query secrets in a menu description.
+    try { const url = new URL(profile.baseURL); endpoint = url.host + url.pathname; }
+    catch { endpoint = IexaI18n.t('model.customEndpoint'); }
+  }
+  return `${protocol} · ${endpoint}${profile.mixrouterProviderId ? ' · ' + profile.mixrouterProviderId : ''}`;
+}
+
+// GET /api/profiles exposes only masked keys. Never use that lossy display
+// value as identity: two different credentials may have the same prefix/suffix.
+function modelSelectorAccounts(group) {
+  if (!group) return [];
+  const accounts = new Map();
+  const legacyGroups = new Map();
+  for (const profile of group.profiles) {
+    if (profile.accountId || profile.accountName || profile.mixrouterProviderId) continue;
+    const route = modelSelectorRouteKey(profile, false);
+    if (!legacyGroups.has(route)) legacyGroups.set(route, []);
+    legacyGroups.get(route).push(profile);
+  }
+  for (const profile of group.profiles) {
+    // Old single-account channels have one profile per model and route. Keep
+    // that view until metadata arrives; ambiguous profiles remain isolated.
+    const legacy = legacyGroups.get(modelSelectorRouteKey(profile, false)) || [];
+    const ambiguousLegacy = new Set(legacy.map(item => item.model)).size !== legacy.length;
+    const key = profile.accountId ? 'account:' + profile.accountId
+      : 'legacy:' + (ambiguousLegacy || profile.accountName || profile.mixrouterProviderId ? profile.id : legacy[0].id);
+    if (!accounts.has(key)) {
+      accounts.set(key, {
+        key,
+        name: profile.accountName || IexaI18n.t('model.defaultAccount'),
+        profiles: [],
+      });
+    }
+    const account = accounts.get(key);
+    if (profile.accountName) account.name = profile.accountName;
+    account.profiles.push(profile);
+  }
+  const result = [...accounts.values()];
+  for (const [index, account] of result.entries()) {
+    if (result.length > 1 && !account.profiles.some(profile => profile.accountName)) {
+      account.name = IexaI18n.t('model.numberedAccount', { count: index + 1 });
+    }
+  }
+  return result;
+}
+
+function selectedModelSelectorAccount(accounts) {
+  const active = activeSessionProfile();
+  const selected = accounts.find(account => account.key === modelSelectorAccount)
+    || accounts.find(account => account.profiles.some(profile => profile.id === modelSelectorAccountProfile))
+    || accounts.find(account => account.profiles.some(profile => profile.id === active?.id))
+    || accounts[0];
+  modelSelectorAccount = selected?.key || '';
+  modelSelectorAccountProfile = selected?.profiles[0]?.id || '';
+  return selected;
+}
+
+function modelSelectorKeyMask(profile) {
+  const key = String(profile?.apiKey || '');
+  // Display only the server's mask format, never an unexpected raw credential.
+  return key === '***' || /^.{8}\.\.\..{4}$/.test(key) ? key : key ? '••••' : '';
+}
+
+function modelSelectorFocus() {
+  const list = document.getElementById('modelSelectorList');
+  const focused = document.activeElement;
+  return list?.contains(focused) ? { ...focused.dataset } : null;
+}
+
+function restoreModelSelectorFocus(focused) {
+  if (!focused) return;
+  const options = [...document.querySelectorAll('#modelSelectorList button:not(:disabled)')];
+  const match = options.find(option => ['id', 'provider', 'account', 'accountProfile', 'action'].some(key => focused[key] && focused[key] === option.dataset[key]));
+  (match || options.find(option => option.classList.contains('is-active')) || options[0])?.focus({ preventScroll: true });
+}
+
 function focusModelSelectorOption() {
   const list = document.getElementById('modelSelectorList');
-  (list?.querySelector('.is-active') || list?.querySelector('button'))?.focus({ preventScroll: true });
+  (list?.querySelector('.is-active:not(:disabled)') || list?.querySelector('button:not(:disabled)'))?.focus({ preventScroll: true });
 }
 
 function showModelSelectorProviders() {
   const previous = modelSelectorProvider;
   modelSelectorProvider = '';
+  modelSelectorAccount = '';
+  modelSelectorAccountProfile = '';
+  modelSelectorAccountPage = false;
+  modelSelectorFeedback = null;
   renderModelSelectorList();
   const options = document.querySelectorAll('#modelSelectorList button');
   ([...options].find(option => option.dataset.provider === previous) || options[0])?.focus({ preventScroll: true });
+}
+
+function showModelSelectorParent() {
+  if (!modelSelectorAccountPage) { showModelSelectorProviders(); return; }
+  modelSelectorAccountPage = false;
+  modelSelectorFeedback = null;
+  renderModelSelectorList();
+  document.querySelector('#modelSelectorList [data-action="accounts"]')?.focus({ preventScroll: true });
+}
+
+function showModelSelectorAccounts() {
+  modelSelectorAccountPage = true;
+  modelSelectorFeedback = null;
+  renderModelSelectorList();
+  focusModelSelectorOption();
+  // Only entering this explicit account page triggers the first sync; opening
+  // the model picker and ordinary refreshes remain read-only.
+  if (!modelSelectorSyncAttempted) void syncModelSelectorAccounts();
+}
+
+async function syncModelSelectorAccounts() {
+  if (modelSelectorSyncBusy) return;
+  modelSelectorSyncAttempted = true;
+  modelSelectorSyncBusy = true;
+  modelSelectorSyncFeedback = null;
+  renderModelSelectorList();
+  try {
+    const response = await fetch(`${API_BASE}/api/profiles/sync-mixrouter-codex`, { method: 'POST' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok !== true) throw new Error(IexaI18n.t('model.syncAccountsFailed'));
+    await refreshModelSelector();
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    modelSelectorSyncFeedback = {
+      text: IexaI18n.t('model.syncAccountsDone', { accounts: count(data.accounts), added: count(data.added), updated: count(data.updated) }),
+    };
+  } catch {
+    modelSelectorSyncFeedback = { text: IexaI18n.t('model.syncAccountsFailed'), error: true };
+  } finally {
+    modelSelectorSyncBusy = false;
+    renderModelSelectorList();
+  }
+}
+
+async function selectModelSelectorAccount(key) {
+  if (modelSelectorSelectionBusy) return;
+  const group = modelSelectorGroups().find(item => item.key === modelSelectorProvider);
+  const account = modelSelectorAccounts(group).find(item => item.key === key);
+  if (!account) return;
+  const active = activeSessionProfile();
+  if (active && group.profiles.some(profile => profile.id === active.id) && isProcessing) {
+    modelSelectorFeedback = { text: IexaI18n.t('model.accountBusy'), error: true };
+    renderModelSelectorList();
+    addError(modelSelectorFeedback.text);
+    return;
+  }
+  if (!active || !group.profiles.some(profile => profile.id === active.id)) {
+    // Merely browsing another channel must not rebind this conversation.
+    modelSelectorAccount = key;
+    modelSelectorAccountPage = false;
+    modelSelectorFeedback = { text: IexaI18n.t('model.accountChooseModel') };
+    renderModelSelectorList();
+    focusModelSelectorOption();
+    return;
+  }
+  const target = account.profiles.find(profile => profile.id === active.id)
+    || account.profiles.find(profile => modelSelectorRouteKey(profile) === modelSelectorRouteKey(active));
+  if (!target) {
+    modelSelectorAccount = key;
+    modelSelectorAccountPage = false;
+    const message = account.profiles.some(profile => profile.model === active.model)
+      ? 'model.accountMissingRoute' : 'model.accountMissingModel';
+    modelSelectorFeedback = { text: IexaI18n.t(message, { model: active.model }), error: true };
+    renderModelSelectorList();
+    focusModelSelectorOption();
+    return;
+  }
+  // Switching credentials is the same session-scoped model binding operation,
+  // with an exact model match. No global active-profile mutation or rotation.
+  await selectModelProfile(target.id, { accountSwitch: true });
 }
 
 function renderModelSelectorList() {
@@ -299,27 +491,92 @@ function renderModelSelectorList() {
   const heading = document.getElementById('modelSelectorHeading');
   const back = document.getElementById('modelSelectorBack');
   if (!menu || !list || !heading || !back) return;
+  const focused = modelSelectorFocus();
+  if (modelSelectorSessionId !== visibleSessionId) {
+    modelSelectorSessionId = visibleSessionId;
+    modelSelectorAccount = '';
+    modelSelectorAccountProfile = '';
+    modelSelectorFeedback = null;
+  }
   const groups = modelSelectorGroups();
   const group = groups.find(item => item.key === modelSelectorProvider);
-  if (!group) modelSelectorProvider = '';
+  if (!group) {
+    modelSelectorProvider = '';
+    modelSelectorAccount = '';
+    modelSelectorAccountProfile = '';
+    modelSelectorAccountPage = false;
+  }
+  const accounts = modelSelectorAccounts(group);
+  const account = selectedModelSelectorAccount(accounts);
   const active = activeSessionProfile();
-  menu.dataset.level = group ? 'models' : 'providers';
-  heading.textContent = group ? group.name : IexaI18n.t('model.providers');
+  menu.dataset.level = group ? modelSelectorAccountPage ? 'accounts' : 'models' : 'providers';
+  heading.textContent = group ? group.name + (modelSelectorAccountPage ? ' · API Key' : '') : IexaI18n.t('model.providers');
   heading.removeAttribute('data-i18n');
   back.hidden = !group;
-  list.setAttribute('role', group ? 'listbox' : 'menu');
+  const backKey = modelSelectorAccountPage ? 'model.backToModels' : 'model.backToProviders';
+  back.title = IexaI18n.t(backKey);
+  back.setAttribute('aria-label', IexaI18n.t(backKey));
+  back.setAttribute('data-i18n-title', backKey);
+  back.setAttribute('data-i18n-aria', backKey);
+  list.setAttribute('role', 'menu');
   list.replaceChildren();
-  if (group) {
-    for (const profile of group.profiles) {
+  if (group && modelSelectorAccountPage) {
+    const note = document.createElement('p');
+    note.className = 'model-selector-account-note';
+    note.textContent = IexaI18n.t('model.accountSyncNote');
+    list.appendChild(note);
+    const sync = document.createElement('button');
+    sync.type = 'button';
+    sync.className = 'model-selector-option model-selector-account-sync';
+    sync.dataset.action = 'sync-accounts';
+    sync.setAttribute('role', 'menuitem');
+    sync.setAttribute('aria-disabled', String(modelSelectorSyncBusy));
+    sync.dataset.busy = String(modelSelectorSyncBusy);
+    sync.textContent = IexaI18n.t(modelSelectorSyncBusy ? 'model.syncingAccounts' : 'model.syncAccounts');
+    sync.addEventListener('click', event => { event.stopPropagation(); void syncModelSelectorAccounts(); });
+    list.appendChild(sync);
+    for (const item of accounts) {
+      const option = document.createElement('button');
+      const selected = item.key === account?.key;
+      const mask = modelSelectorKeyMask(item.profiles[0]);
+      option.type = 'button';
+      option.className = 'model-selector-option model-selector-account' + (selected ? ' is-active' : '');
+      option.dataset.account = item.key;
+      option.dataset.accountProfile = item.profiles[0].id;
+      option.setAttribute('role', 'menuitemradio');
+      option.setAttribute('aria-checked', String(selected));
+      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(item.name)}</span>${mask ? `<span class="model-selector-option-desc">${escapeHtml(mask)}</span>` : ''}</span><span class="model-selector-option-check" aria-hidden="true"></span>`;
+      option.addEventListener('click', event => { event.stopPropagation(); void selectModelSelectorAccount(item.key); });
+      list.appendChild(option);
+    }
+  } else if (group) {
+    const keyOption = document.createElement('button');
+    keyOption.type = 'button';
+    keyOption.className = 'model-selector-option model-selector-provider model-selector-account-entry';
+    keyOption.dataset.action = 'accounts';
+    keyOption.setAttribute('role', 'menuitem');
+    keyOption.setAttribute('aria-haspopup', 'menu');
+    keyOption.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">API Key</span><span class="model-selector-option-desc">${escapeHtml(account?.name || '')}</span></span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-chevron-right"/></svg>`;
+    keyOption.addEventListener('click', event => { event.stopPropagation(); showModelSelectorAccounts(); });
+    list.appendChild(keyOption);
+    const models = new Map();
+    for (const profile of account?.profiles || []) {
+      const route = modelSelectorRouteKey(profile);
+      if (!models.has(route) || profile.id === active?.id) models.set(route, profile);
+    }
+    const modelCounts = new Map();
+    for (const profile of models.values()) modelCounts.set(profile.model, (modelCounts.get(profile.model) || 0) + 1);
+    for (const profile of models.values()) {
       const option = document.createElement('button');
       option.type = 'button';
       option.className = 'model-selector-option' + (profile.id === active?.id ? ' is-active' : '');
       option.dataset.id = profile.id;
-      option.setAttribute('role', 'option');
-      option.setAttribute('aria-selected', String(profile.id === active?.id));
-      option.title = profile.model;
-      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(profile.model)}</span></span><span class="model-selector-option-check" aria-hidden="true"></span>`;
-      option.addEventListener('click', () => selectModelProfile(profile.id));
+      option.setAttribute('role', 'menuitemradio');
+      option.setAttribute('aria-checked', String(profile.id === active?.id));
+      const routeLabel = modelCounts.get(profile.model) > 1 ? modelSelectorRouteLabel(profile) : '';
+      option.title = profile.model + (routeLabel ? ' · ' + routeLabel : '');
+      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(profile.model)}</span>${routeLabel ? `<span class="model-selector-option-desc">${escapeHtml(routeLabel)}</span>` : ''}</span><span class="model-selector-option-check" aria-hidden="true"></span>`;
+      option.addEventListener('click', event => { event.stopPropagation(); void selectModelProfile(profile.id); });
       list.appendChild(option);
     }
   } else {
@@ -330,21 +587,42 @@ function renderModelSelectorList() {
       option.className = 'model-selector-option model-selector-provider' + (selected ? ' is-active' : '');
       option.dataset.provider = provider.key;
       option.setAttribute('role', 'menuitem');
+      option.setAttribute('aria-haspopup', 'menu');
       if (selected) option.setAttribute('aria-current', 'true');
-      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(provider.name)}</span></span><span class="model-selector-count">${escapeHtml(IexaI18n.t('model.modelCount', { count: provider.profiles.length }))}</span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-chevron-right"/></svg>`;
+      const count = new Set(provider.profiles.map(profile => modelSelectorRouteKey(profile))).size;
+      option.innerHTML = `<span class="model-selector-option-main"><span class="model-selector-option-title">${escapeHtml(provider.name)}</span></span><span class="model-selector-count">${escapeHtml(IexaI18n.t('model.modelCount', { count }))}</span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-chevron-right"/></svg>`;
       option.addEventListener('click', event => {
         event.stopPropagation();
         modelSelectorProvider = provider.key;
+        modelSelectorAccount = '';
+        modelSelectorAccountProfile = '';
+        modelSelectorAccountPage = false;
+        modelSelectorFeedback = null;
         renderModelSelectorList();
         focusModelSelectorOption();
       });
       list.appendChild(option);
     }
   }
+  let feedback = document.getElementById('modelSelectorFeedback');
+  if (!feedback) {
+    feedback = document.createElement('p');
+    feedback.id = 'modelSelectorFeedback';
+    feedback.className = 'model-selector-feedback';
+    feedback.setAttribute('role', 'status');
+    feedback.setAttribute('aria-live', 'polite');
+    list.after(feedback);
+  }
+  const message = modelSelectorFeedback || (modelSelectorAccountPage ? modelSelectorSyncFeedback : null);
+  feedback.hidden = !message;
+  feedback.textContent = message?.text || '';
+  feedback.classList.toggle('is-error', !!message?.error);
+  restoreModelSelectorFocus(focused);
   if (menu.style.display === 'flex') globalThis.IexaComposerMenu?.reposition();
 }
 
-async function selectModelProfile(id) {
+async function selectModelProfile(id, options = {}) {
+  if (modelSelectorSelectionBusy) return;
   const sessionId = visibleSessionId;
   const selectedSession = sessionsCache.find((session) => session.id === sessionId);
   const boundId = selectedSession?.modelSelectionRequired ? '' : selectedSession?.modelBinding?.profileId;
@@ -352,11 +630,18 @@ async function selectModelProfile(id) {
     setModelMenuOpen(false);
     return;
   }
+  const reportFailure = message => {
+    if (visibleSessionId !== sessionId) return;
+    modelSelectorFeedback = { text: message, error: true };
+    renderModelSelectorList();
+    addError(message);
+  };
   if (isProcessing) {
-    addError(IexaI18n.t('model.modelBusy'));
-    setModelMenuOpen(false);
+    reportFailure(IexaI18n.t(options.accountSwitch ? 'model.accountBusy' : 'model.modelBusy'));
     return;
   }
+  modelSelectorSelectionBusy = true;
+  modelSelectorFeedback = null;
   if (typeof beginSessionMutation === 'function') beginSessionMutation();
   try {
     const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/model`, {
@@ -365,16 +650,27 @@ async function selectModelProfile(id) {
       body: JSON.stringify({ profileId: id }),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      addError(data.error || IexaI18n.t('model.modelFailed'));
+    if (!response.ok || !data.session || data.session.modelBinding?.profileId !== id) {
+      reportFailure(options.accountSwitch && response.status === 409
+        ? IexaI18n.t('model.accountBusy') : data.error || IexaI18n.t('model.modelFailed'));
       return;
     }
     const index = sessionsCache.findIndex((session) => session.id === sessionId);
-    if (index >= 0 && data.session) sessionsCache[index] = { ...sessionsCache[index], ...data.session };
+    if (index >= 0) sessionsCache[index] = { ...sessionsCache[index], ...data.session };
     if (visibleSessionId !== sessionId) return;
     setModelMenuOpen(false);
-    await refreshModelSelector();
-  } finally { if (typeof endSessionMutation === 'function') endSessionMutation(); }
+    try { await refreshModelSelector(); }
+    catch {
+      // The binding was already confirmed; a later list refresh is not a
+      // failed switch and must never invite an accidental retry of that write.
+      if (visibleSessionId === sessionId) addError(IexaI18n.t('model.refreshFailed'));
+    }
+  } catch {
+    reportFailure(IexaI18n.t('model.modelFailed'));
+  } finally {
+    modelSelectorSelectionBusy = false;
+    if (typeof endSessionMutation === 'function') endSessionMutation();
+  }
 }
 
 function paintModelSelector(data) {
@@ -386,24 +682,23 @@ function paintModelSelector(data) {
   if (!btn || !label || !list) return;
 
   modelSelectorProfiles = data.profiles || [];
-  list.innerHTML = '';
-  if (!modelSelectorProfiles.length) {
-    label.textContent = IexaI18n.t('model.none');
-    btn.disabled = true;
-    hint.textContent = IexaI18n.t('model.addInSettings');
-    return;
-  }
-
-  btn.disabled = false;
+  btn.disabled = !modelSelectorProfiles.length;
+  if (!modelSelectorProfiles.length) list.replaceChildren();
   const session = sessionsCache.find((item) => item.id === visibleSessionId);
   const binding = session?.modelBinding;
   const active = session?.modelSelectionRequired ? null :
     modelSelectorProfiles.find((profile) => profile.id === binding?.profileId);
   activeProfileId = data.activeProfileId || '';
-  label.textContent = active ? active.name || (active.provider + '/' + active.model) : IexaI18n.t('model.choose');
+  label.textContent = active ? active.accountName
+    ? `${active.providerName || active.provider} · ${active.accountName} / ${active.model}`
+    : active.name || (active.provider + '/' + active.model) : IexaI18n.t('model.choose');
   btn.title = active ? IexaI18n.t('model.sessionModel', { provider: active.provider, model: active.model }) : IexaI18n.t('model.choose');
   const routeName = active?.provider === 'anthropic' ? 'Messages' : active?.apiMode === 'responses' ? 'Responses' : 'Chat';
   hint.textContent = active ? IexaI18n.t('model.sessionMeta', { provider: active.provider, model: active.model, route: routeName }) : IexaI18n.t('model.choose');
+  if (!modelSelectorProfiles.length) {
+    label.textContent = IexaI18n.t('model.none');
+    hint.textContent = IexaI18n.t('model.addInSettings');
+  }
   syncFastModeUI();
   applyThinkingLevelUI(data.thinkingLevel || currentThinkingLevel);
   document.dispatchEvent(new Event('token-calculator-profile-change'));
@@ -426,17 +721,21 @@ function initModelSelectorControl() {
   const wrap = document.getElementById('modelSelectorWrap');
   if (!btn || !wrap) return;
   btn.addEventListener('click', () => setModelMenuOpen(btn.getAttribute('aria-expanded') !== 'true'));
-  document.getElementById('modelSelectorBack')?.addEventListener('click', showModelSelectorProviders);
+  document.getElementById('modelSelectorBack')?.addEventListener('click', showModelSelectorParent);
   document.getElementById('modelSelectorMenu')?.addEventListener('keydown', event => {
     if ((event.key === 'ArrowLeft' || event.key === 'Escape') && modelSelectorProvider) {
       event.preventDefault(); event.stopPropagation();
-      showModelSelectorProviders();
+      showModelSelectorParent();
       return;
     }
-    const options = [...document.querySelectorAll('#modelSelectorList button')];
-    const index = options.indexOf(document.activeElement);
-    if (event.key === 'ArrowRight' && document.activeElement?.dataset.provider) {
-      event.preventDefault(); document.activeElement.click(); return;
+    const options = [...document.querySelectorAll('#modelSelectorList button:not(:disabled)')];
+    const focused = document.activeElement;
+    const index = options.indexOf(focused);
+    if (event.key === 'ArrowRight' && (focused?.dataset.provider || focused?.dataset.action === 'accounts')) {
+      event.preventDefault(); focused.click(); return;
+    }
+    if ((event.key === 'Enter' || event.key === ' ') && index >= 0) {
+      event.preventDefault(); focused.click(); return;
     }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || !options.length) return;
     event.preventDefault();
@@ -453,9 +752,12 @@ function initModelSelectorControl() {
     refresh.dataset.busy = 'true';
     try {
       await refreshModelSelector();
+    } catch {
+      modelSelectorFeedback = { text: IexaI18n.t('model.refreshFailed'), error: true };
+      renderModelSelectorList();
     } finally {
       refresh.dataset.busy = 'false';
-      if (refresh.isConnected) refresh.focus({ preventScroll: true });
+      if (refresh.isConnected && btn.getAttribute('aria-expanded') === 'true') refresh.focus({ preventScroll: true });
     }
   });
   document.addEventListener('click', (e) => {

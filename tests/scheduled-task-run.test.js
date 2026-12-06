@@ -8,6 +8,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'iexa-scheduled-run-'));
 process.env.IEXA_WORKSPACE = path.join(directory, 'workspace');
+const restoreSecrets = require('./helpers/protected-settings.cjs')(directory);
 const backend = require('../dist/main/server');
 let server, upstream, endpoint, token, baseURL;
 const prompts = [];
@@ -52,6 +53,7 @@ test.before(async () => {
 test.after(async () => {
   await new Promise((resolve) => setTimeout(resolve, 150));
   for (const target of [server, upstream]) if (target) { target.closeAllConnections(); await new Promise((r) => target.close(r)); }
+  restoreSecrets();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 

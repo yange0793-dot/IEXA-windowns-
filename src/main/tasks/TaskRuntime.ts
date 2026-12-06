@@ -7,6 +7,7 @@
 // the assembly here is what stops server.ts from becoming the scheduler's home.
 // =============================================================================
 import { TaskScheduler } from './Scheduler';
+import { readSSEFrames } from '../providers/stream-utils';
 
 interface TaskProfile {
   id: string;
@@ -83,6 +84,7 @@ export function createTaskScheduler(deps: TaskRuntimeDeps): TaskScheduler {
       sendPrompt: async (sessionId, prompt) => {
         const endpoint = deps.endpoint();
         if (!endpoint) throw new Error('本地服务尚未就绪');
+        const signal = AbortSignal.timeout(30 * 60_000);
         const response = await fetch(`${endpoint.baseUrl}/api/chat`, {
           method: 'POST',
           headers: {
@@ -93,7 +95,7 @@ export function createTaskScheduler(deps: TaskRuntimeDeps): TaskScheduler {
           body: JSON.stringify({ sessionId, message: prompt }),
           // A provider that never closes its stream must not pin the task as
           // running forever; the cap is generous because real turns can be long.
-          signal: AbortSignal.timeout(30 * 60_000),
+          signal,
         });
         if (!response.ok) {
           const raw = await response.text().catch(() => '');
@@ -101,13 +103,38 @@ export function createTaskScheduler(deps: TaskRuntimeDeps): TaskScheduler {
           try { detail = JSON.parse(raw).error || raw; } catch { /* plain text body */ }
           throw new Error(detail || `请求失败（${response.status}）`);
         }
-        // Draining the stream is what waits for the turn to finish; the chunks
-        // themselves are already being persisted and broadcast by the chat route.
         const reader = response.body?.getReader();
-        if (!reader) return;
-        for (;;) {
-          const { done } = await reader.read();
-          if (done) break;
+        if (!reader) throw new Error('定时任务响应没有事件流，未收到 done 完成终态');
+        let completed = false;
+        try {
+          for await (const frame of readSSEFrames(reader, signal)) {
+            if (frame.event === 'cancelled') throw new Error('定时任务执行已取消');
+            if (frame.event === 'paused') throw new Error('定时任务执行已暂停，尚未完成');
+            if (frame.event === 'error') {
+              let detail = frame.data;
+              try {
+                const error = JSON.parse(frame.data);
+                detail = typeof error?.message === 'string' ? error.message
+                  : typeof error?.error === 'string' ? error.error : frame.data;
+              } catch { /* Preserve a plain-text error from the chat endpoint. */ }
+              throw new Error(`定时任务执行失败：${detail || '聊天接口返回 error 事件'}`);
+            }
+            if (frame.event !== 'done') continue;
+            let terminal: unknown;
+            try { terminal = JSON.parse(frame.data); }
+            catch { throw new Error('定时任务 done 终态不是有效 JSON'); }
+            const stopReason = terminal && typeof terminal === 'object' && !Array.isArray(terminal)
+              ? (terminal as Record<string, unknown>).stopReason : undefined;
+            if (stopReason === 'maxTokens') throw new Error('定时任务输出达到上限（maxTokens），未完整完成');
+            if (stopReason === 'refusal') throw new Error('定时任务被模型拒绝（refusal）');
+            if (stopReason === 'toolUse') throw new Error('定时任务仍停在工具调用（toolUse），未收到完整完成结果');
+            if (stopReason !== 'endTurn') throw new Error('定时任务 done 终态缺少有效 stopReason');
+            completed = true;
+          }
+          if (!completed) throw new Error('定时任务事件流提前结束，未收到 done 完成终态');
+        } finally {
+          void reader.cancel().catch(() => {});
+          reader.releaseLock();
         }
       },
     },

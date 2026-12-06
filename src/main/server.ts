@@ -24,9 +24,13 @@ import { AgentRuntime, AgentRuntimeConfig } from './runtime/AgentRuntime';
 import { awaitOrAbort } from './runtime/AbortWait';
 import { STREAM_RATE_VERSION } from './agent/AgentLoop';
 import { ProviderFactory } from './providers/ProviderFactory';
+import { readMixRouterCodexSource, mergeMixRouterCodexAccounts } from './providers/MixRouterCodexAccounts';
 import { makeAgentTools } from './tools/ToolDefinitions';
 import { appSettingsToolDefinition } from './tools/AppSettingsTool';
 import { XIAONAN_MEMORY_TOOLS } from './xiaonan/MemoryTools';
+import { ManagedMemory } from './memory/ManagedMemory';
+import { ManagedMemoryStore } from './memory/ManagedMemoryStore';
+import { AutomaticSync } from './webdav/AutomaticSync';
 import { AgentLoopCallbacks, AgentToolDefinition, LLMUsage, ProviderConfig, ProviderType } from './providers/types';
 import { setConfigFile, loadConfig, saveConfig, testConnection, syncAll, listSyncConflicts, previewSyncConflict, resolveSyncConflict, WebDAVConfig } from './webdav-sync';
 import {
@@ -212,6 +216,44 @@ const MEMORY_DIR = path.join(WORKSPACE_DIR, '.iexa-memory');
  * using `.iexa-memory`; this path gets its own file set.
  */
 const NATURE_MEMORY_DIR = path.join(WORKSPACE_DIR, '.iexa-nature-memory');
+const managedMemories = new Map<string, ManagedMemory>();
+const automaticWebDAV = new AutomaticSync({
+  enabled: () => { const config = loadConfig(); return config.enabled && config.autoSync && !!config.url; },
+  sync: () => syncAll(loadConfig(), WORKSPACE_DIR, SESSIONS_DIR, SETTINGS_FILE, SESSIONS_FILE),
+  onError: error => console.error('[iExA sync]', error.message),
+});
+
+function memoryForSession(sessionId: string, natural?: boolean): ManagedMemory {
+  const session = loadSessionStore().sessions.find(item => item.id === sessionId);
+  const root = (natural ?? session?.natural === true) ? NATURE_MEMORY_DIR : MEMORY_DIR;
+  let memory = managedMemories.get(root);
+  if (!memory) {
+    memory = new ManagedMemory(root, {
+      provider: id => {
+        const profile = profileForSession(id);
+        if (!profile?.apiKey) return null;
+        const selected = loadSessionStore().sessions.find(item => item.id === id);
+        return ProviderFactory.create({ type: profile.provider as ProviderType, name: profile.provider,
+          model: profile.model, apiKey: profile.apiKey, userAgent: profile.userAgent,
+          baseURL: profile.baseURL || undefined, thinkingLevel: getThinkingLevel(),
+          reasoningLevels: profile.reasoningLevels,
+          fastMode: selected?.fastModeEnabled === true && profileSupportsFastMode(profile),
+          apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions' });
+      },
+      onUsage: (id, usage) => { const profile = profileForSession(id); if (profile) recordTokenUsage(profile, usage); },
+      onError: error => console.error('[iExA memory]', error.message),
+    });
+    managedMemories.set(root, memory);
+  }
+  return memory;
+}
+
+async function resumeManagedMemories(): Promise<void> {
+  for (const session of loadSessionStore().sessions) {
+    if (session.botId || !profileForSession(session.id)?.apiKey) continue;
+    await memoryForSession(session.id).enqueue(session.id, loadMessages(session.id));
+  }
+}
 
 /**
  * 记忆的归属说明，随笔记一起交给模型。
@@ -428,6 +470,11 @@ interface ModelProfile {
   name: string;
   /** Display channel name, independent of the API provider implementation. */
   providerName?: string;
+  /** Credential identity within a channel; never the API key or its mask. */
+  accountId?: string;
+  accountName?: string;
+  /** Read-only origin of accounts imported from MixRouter's Codex registry. */
+  mixrouterProviderId?: string;
   provider: string;
   model: string;
   apiKey: string;
@@ -452,9 +499,18 @@ interface ModelProfile {
   tokenPrice?: TokenPrice;
 }
 
+interface LastRequestModelConfig {
+  profileId: string;
+  thinkingLevel: ReturnType<typeof normalizeThinkingLevel>;
+  fastModeEnabled: boolean;
+  contextCompactionLimit?: number;
+  contextCompactionThreshold?: number;
+}
+
 interface AppSettings {
   profiles: ModelProfile[];
   activeProfileId: string;
+  lastRequestModelConfig?: LastRequestModelConfig;
   /** Global thinking effort: off | low | medium | high (iOS-style). */
   thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   /** User-selected context ceiling for automatic compaction. */
@@ -490,6 +546,7 @@ function loadSettings(): AppSettings {
       return {
         profiles: raw.profiles || [],
         activeProfileId: raw.activeProfileId || raw.profiles?.[0]?.id || '',
+        lastRequestModelConfig: normalizeLastRequestModelConfig(raw.lastRequestModelConfig),
         thinkingLevel: normalizeThinkingLevel(raw.thinkingLevel),
         contextCompactionLimit: normalizeContextCompactionLimit(raw.contextCompactionLimit),
         contextCompactionThreshold: normalizeContextCompactionThreshold(raw.contextCompactionThreshold),
@@ -502,6 +559,67 @@ function loadSettings(): AppSettings {
     }
   } catch (error) { throw error; }
   return { profiles: [], activeProfileId: '', thinkingLevel: 'medium', permissionMode: 'risk' };
+}
+
+// Request defaults are separate from session bindings: selecting or viewing an
+// old conversation must never replace the model remembered for the next launch.
+function normalizeLastRequestModelConfig(value: Record<string, unknown> | null | undefined): LastRequestModelConfig | undefined {
+  if (!value || typeof value !== 'object' || typeof value.profileId !== 'string' || !value.profileId.trim()) return undefined;
+  return {
+    profileId: value.profileId.trim(),
+    thinkingLevel: normalizeThinkingLevel(value.thinkingLevel),
+    fastModeEnabled: value.fastModeEnabled === true,
+    contextCompactionLimit: normalizeContextCompactionLimit(value.contextCompactionLimit),
+    contextCompactionThreshold: normalizeContextCompactionThreshold(value.contextCompactionThreshold),
+  };
+}
+
+function defaultRequestProfile(settings: AppSettings): ModelProfile | undefined {
+  return settings.profiles.find(profile => profile.id === settings.lastRequestModelConfig?.profileId)
+    || settings.profiles.find(profile => profile.id === settings.activeProfileId)
+    || settings.profiles[0];
+}
+
+function rememberRequestModelConfig(profile: ModelProfile, session: Session): void {
+  const settings = loadSettings();
+  settings.activeProfileId = profile.id;
+  settings.lastRequestModelConfig = {
+    profileId: profile.id,
+    thinkingLevel: normalizeThinkingLevel(settings.thinkingLevel),
+    fastModeEnabled: session.fastModeEnabled === true && profileSupportsFastMode(profile),
+    contextCompactionLimit: settings.contextCompactionLimit,
+    contextCompactionThreshold: settings.contextCompactionThreshold,
+  };
+  saveSettings(settings);
+}
+
+let requestModelDefaultsRestored = false;
+function restoreRequestModelDefaults(): void {
+  if (requestModelDefaultsRestored) return;
+  const settings = loadSettings();
+  const previous = settings.lastRequestModelConfig;
+  if (previous && settings.profiles.some(profile => profile.id === previous.profileId)) {
+    settings.activeProfileId = previous.profileId;
+    settings.thinkingLevel = previous.thinkingLevel;
+    settings.contextCompactionLimit = previous.contextCompactionLimit;
+    settings.contextCompactionThreshold = previous.contextCompactionThreshold;
+    saveSettings(settings);
+  }
+  // Repair only empty, unconfigured sessions left by the old new-chat flow.
+  // Existing bindings, including deleted profiles, must remain untouched.
+  const store = loadSessionStoreStrict();
+  const profile = defaultRequestProfile(settings);
+  let changed = false;
+  if (profile) for (const session of store.sessions) {
+    if (session.modelBinding || session.messageCount || session.botId) continue;
+    session.modelBinding = modelBindingForProfile(profile);
+    session.modelSelectionRequired = false;
+    session.fastModeEnabled = profileSupportsFastMode(profile) && (previous?.profileId === profile.id
+      ? previous.fastModeEnabled : profile.fastModeDefault === true);
+    changed = true;
+  }
+  if (changed) saveSessionStore(store);
+  requestModelDefaultsRestored = true;
 }
 
 function profileLikelySupportsVision(profile: ModelProfile | null | undefined): boolean {
@@ -1003,12 +1121,10 @@ async function saveMessages(
       const onDisk = messageStore.loadSync(sessionId);
       before = Array.isArray(onDisk) ? onDisk.length : 0;
     } catch {
-      console.error(`[iExA] write refused for ${sessionId}: existing file is unreadable`);
-      return;
+      throw new Error(`Session write refused for ${sessionId}: existing file is unreadable.`);
     }
     if (before >= 20 && msgs.length < before / 2) {
-      console.error(`[iExA] write refused for ${sessionId}: ${before} -> ${msgs.length} messages`);
-      return;
+      throw new Error(`Session write refused for ${sessionId}: ${before} -> ${msgs.length} messages.`);
     }
   }
   // Undo snapshots go to content-addressed files; the session keeps only refs.
@@ -1274,6 +1390,9 @@ function lastCompleteExchange<T extends { role: string }>(messages: T[], exchang
 function loadRecentMemories(maxFiles = 999, maxChars = MAX_AUTO_MEMORY_CHARS, dir = MEMORY_DIR): string {
   try {
     if (!fs.existsSync(dir)) return '';
+    if (fs.existsSync(path.join(dir, 'managed-memory.json'))) {
+      return new ManagedMemoryStore(dir).list().map(fact => `[${fact.id} revision=${fact.revision}] ${fact.content}`).join('\n\n');
+    }
     const files = fs.readdirSync(dir)
       // SOUL already leads the system envelope; never duplicate it as historical memory.
       .filter((f) => f.endsWith('.md') && f.toLowerCase() !== 'soul.md')
@@ -1691,7 +1810,10 @@ const jobBridge: JobBridge = {
     if (!job) return null;
     const stored = jobOutputs.get(JSON.stringify([sessionId, job.id]));
     const record = stored?.sessionId === sessionId ? stored : undefined;
-    return { job: jobSummary(job), output: record?.output || '', recorded: !!record };
+    if (record) return { job: jobSummary(job), output: record.output, recorded: true };
+    const saved = loadMessages(sessionId).flatMap(message => message.toolCalls || [])
+      .find(call => call.id === job.toolId && call.name === job.toolName && call.result);
+    return { job: jobSummary(job), output: saved?.result?.output || '', recorded: !!saved?.result };
   },
 };
 function createTurnJob(sessionId: string, message: string): SessionJob {
@@ -1831,6 +1953,7 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
       const root = path.resolve(skillsDir).replace(/\\/g, '/').toLowerCase();
       if (norm.startsWith(root) && norm.endsWith('skill.md')) {
         skillStore.reload();
+        invalidateAllAgentsForNextTurn();
         console.log('[Skills] reloaded after agent write:', resolvedPath);
       }
     },
@@ -2064,6 +2187,10 @@ async function saveSessionMessages(
     const trimmed = updatedMessages.length > keep ? updatedMessages.slice(updatedMessages.length - keep) : updatedMessages;
 
     await saveMessages(sessionId, trimmed);
+    if (!loadSessionStore().sessions.find(item => item.id === sessionId)?.botId && !status) {
+      try { await memoryForSession(sessionId).enqueue(sessionId, updatedMessages); }
+      catch (error) { console.error('[iExA memory] Could not queue persisted evidence:', (error as Error).message); }
+    }
 
     // The usage record is resolved inside saveSessionContext, which owns the file
     // format; keeping it out of this call keeps this function self-contained.
@@ -2076,6 +2203,7 @@ async function saveSessionMessages(
       sess.updated = Date.now();
       saveSessionStore(store);
     }
+    if (!status) automaticWebDAV.request();
   });
 }
 
@@ -3050,6 +3178,7 @@ function createServer(auth: LocalApiAuth): http.Server {
     if (await handleWebDAVRoute(req, res, url, {
       workspaceDir: WORKSPACE_DIR, sessionsDir: SESSIONS_DIR, settingsFile: SETTINGS_FILE, sessionsStoreFile: SESSIONS_FILE,
       maskPassword: maskKey, loadConfig, saveConfig, testConnection, syncAll,
+      automaticStatus: () => automaticWebDAV.status(),
       listConflicts: listSyncConflicts, previewConflict: previewSyncConflict, resolveConflict: resolveSyncConflict,
     })) return;
 
@@ -3291,6 +3420,7 @@ function createServer(auth: LocalApiAuth): http.Server {
       if (req.method === 'POST') {
         let requestedRoot: string | undefined;
         let requestedProfileId: string | undefined;
+        let sourceSessionId: string | undefined;
         let naturalMode = false;
         try {
           const body = JSON.parse(await readBody(req) || '{}');
@@ -3299,6 +3429,10 @@ function createServer(auth: LocalApiAuth): http.Server {
           if (body.profileId !== undefined) {
             if (typeof body.profileId !== 'string' || !body.profileId.trim()) throw new Error('模型 ID 格式无效');
             requestedProfileId = body.profileId.trim();
+          }
+          if (body.sourceSessionId !== undefined) {
+            if (typeof body.sourceSessionId !== 'string' || !body.sourceSessionId.trim()) throw new Error('来源会话 ID 格式无效');
+            sourceSessionId = body.sourceSessionId.trim();
           }
           naturalMode = body.natural === true;
         } catch (error) { jsonReply(res, 400, { error: (error as Error).message }); return; }
@@ -3313,10 +3447,19 @@ function createServer(auth: LocalApiAuth): http.Server {
           if (existing) { jsonReply(res, 200, { session: existing, reused: true }); return; }
         }
         const store = loadSessionStore();
-        const initialProfile = requestedProfileId
-          ? loadSettings().profiles.find((profile) => profile.id === requestedProfileId)
-          : undefined;
-        if (requestedProfileId && !initialProfile) { jsonReply(res, 404, { error: '模型不存在。' }); return; }
+        const settings = loadSettings();
+        const source = sourceSessionId ? store.sessions.find(session => session.id === sourceSessionId) : undefined;
+        if (sourceSessionId && !source) { jsonReply(res, 404, { error: '来源会话不存在。' }); return; }
+        const inheritedId = requestedProfileId || source?.modelBinding?.profileId;
+        const initialProfile = inheritedId
+          ? settings.profiles.find(profile => profile.id === inheritedId)
+          : defaultRequestProfile(settings);
+        if (inheritedId && !initialProfile) { jsonReply(res, 404, { error: '模型不存在，请重新选择模型。' }); return; }
+        const previous = settings.lastRequestModelConfig;
+        const initialFastMode = source?.modelBinding?.profileId === initialProfile?.id
+          ? source?.fastModeEnabled === true
+          : previous?.profileId === initialProfile?.id
+            ? previous?.fastModeEnabled === true : initialProfile?.fastModeDefault === true;
         const projectRoot = requestedRoot || getProjectRoot();
         const now = Date.now();
         const session: Session = {
@@ -3328,7 +3471,7 @@ function createServer(auth: LocalApiAuth): http.Server {
           updated: now,
           messageCount: 0,
           modelBinding: initialProfile ? modelBindingForProfile(initialProfile) : undefined,
-          fastModeEnabled: initialProfile?.fastModeDefault === true && profileSupportsFastMode(initialProfile),
+          fastModeEnabled: initialFastMode && profileSupportsFastMode(initialProfile),
           modelSelectionRequired: !initialProfile,
           projectRoot: projectRoot || '',
           projectName: projectRoot ? path.basename(projectRoot) : '无项目',
@@ -3666,6 +3809,12 @@ function createServer(auth: LocalApiAuth): http.Server {
           }
           const retainSelected = body.retainSelected !== false;
           const retained = messages.slice(0, messageIndex + (retainSelected ? 1 : 0));
+          const resettingSession = loadSessionStore().sessions.find(item => item.id === sessionId);
+          if (resettingSession && !resettingSession.botId) {
+            const memory = memoryForSession(sessionId);
+            await memory.enqueue(sessionId, messages);
+            await memory.drain(sessionId);
+          }
           cancelSessionAgent(sessionId);
           await saveMessages(sessionId, retained, { allowShrink: true });
           // The conversation just got shorter; its measured size is stale.
@@ -3715,6 +3864,12 @@ function createServer(auth: LocalApiAuth): http.Server {
         if (guard?.locked === true) {
           jsonReply(res, 403, { error: '会话已锁定，先解除锁定再删除。' });
           return;
+        }
+        if (guard && !guard.botId) {
+          const memory = memoryForSession(sid);
+          await memory.enqueue(sid, loadMessages(sid));
+          try { await memory.drain(sid); }
+          catch { throw new HttpError(409, '记忆提炼尚未完成，聊天记录已保留。请在记忆状态恢复后重试删除。'); }
         }
         promptPreviewStore.clear(sid);
         cancelSessionAgent(sid);
@@ -3918,6 +4073,9 @@ function createServer(auth: LocalApiAuth): http.Server {
         const turnThinkingLevel = getThinkingLevel();
         const effectiveThinkingLevel = clampThinkingLevel(turnThinkingLevel, profile.provider, profile.model, profile.reasoningLevels);
 
+        // Persist at request acceptance, not completion: a slower earlier
+        // response must not overwrite a newer request's model choice.
+        rememberRequestModelConfig(profile, botSession);
         // Soft-cancel any in-flight turn but keep agent so multi-turn memory stays warm.
         // If none exists (app restart / first message), create and hydrate from disk.
         cancelSessionAgent(sessionId, false);
@@ -3965,10 +4123,14 @@ function createServer(auth: LocalApiAuth): http.Server {
           durableContext = loadSessionContext(sessionId);
         }
         // Auto-inject recent memories into durable context (跨会话记忆)
-        const recentMemories = loadRecentMemories(999, MAX_AUTO_MEMORY_CHARS, naturalTurnContext ? NATURE_MEMORY_DIR : MEMORY_DIR);
+        const recentMemories = botSession?.botId
+          ? loadRecentMemories(999, MAX_AUTO_MEMORY_CHARS, botStore.memoryDir(botSession.botId))
+          : await memoryForSession(sessionId, naturalTurnContext).recall(message, sessionId, requestController.signal);
         // 记忆是她的笔记本，里面写的「他」是用户。不点明的话，模型读到
         // 「他被酒店摆了一道」会当成自己的经历，用第一人称讲出来。
-        const memorySection = recentMemories
+        const memorySection = !botSession?.botId
+          ? naturalTurnContext && recentMemories ? `${NATURE_MEMORY_PREAMBLE}\n\n${recentMemories}` : recentMemories
+          : recentMemories
           ? naturalTurnContext
             ? `
 
@@ -3987,7 +4149,8 @@ ${recentMemories}
           agent.setSessionContext('');
           agent.setNaturalMemory(memorySection.trim());
         } else {
-          agent.setSessionContext(durableContext + memorySection + getIDEContextForRoot(sessionProjectRoot(sessionId)));
+          agent.setSessionContext(durableContext + getIDEContextForRoot(sessionProjectRoot(sessionId)));
+          agent.setRecalledMemory(memorySection);
         }
         // Restore Codex-style compaction summary (survives restarts)
         const persistedSummary = loadSessionSummary(sessionId);
@@ -4649,6 +4812,35 @@ ${recentMemories}
       return;
     }
 
+    // Import only account variants of channels already configured in iExA.
+    // The source path is local process configuration, never a caller-supplied
+    // filename. Raw keys stay in this process and the encrypted settings vault.
+    if (url.pathname === '/api/profiles/sync-mixrouter-codex' && req.method === 'POST') {
+      try {
+        await readBody(req);
+        const source = readMixRouterCodexSource();
+        const settings = loadSettings();
+        const merged = mergeMixRouterCodexAccounts(settings.profiles, source);
+        if (merged.changedProfileIds.length) {
+          settings.profiles = merged.profiles;
+          saveSettings(settings);
+          const changed = new Set(merged.changedProfileIds);
+          for (const session of loadSessionStore().sessions) {
+            if (session.modelBinding && changed.has(session.modelBinding.profileId)) {
+              invalidateAgentForNextTurn(session.id);
+            }
+          }
+        }
+        // Deliberately do not alter activeProfileId, sessions, Fast/effort,
+        // MixRouter's active_key, its slots or the image-only transport.
+        const { profiles: _profiles, ...summary } = merged;
+        jsonReply(res, 200, { ok: true, ...summary });
+      } catch {
+        jsonReply(res, 400, { error: '无法同步 MixRouter Codex API Key，请检查本机 providers.json 与加密存储是否可用后重试；本次操作不会切换会话账号。' });
+      }
+      return;
+    }
+
     // ===== Fetch models from a custom OpenAI-compatible endpoint =====
     if (url.pathname === '/api/profiles/fetch-models' && req.method === 'POST') {
       const body = await readBody(req);
@@ -4707,13 +4899,22 @@ ${recentMemories}
     if (url.pathname === '/api/profiles') {
       if (req.method === 'GET') {
         const s = loadSettings();
-        const masked = s.profiles.map(p => ({
-          ...p,
-          apiKey: maskKey(p.apiKey),
-          maxThinkingLevel: maxThinkingLevel(p.provider, p.model, p.reasoningLevels),
-          thinkingWire: thinkingWire(p.provider, p.model, p.reasoningLevels),
-          supportsFastMode: profileSupportsFastMode(p),
-        }));
+        // Group legacy profiles by the real credential server-side. A mask is
+        // not an identity (different keys may share its prefix and suffix).
+        // Only an opaque profile-derived id is returned to the renderer.
+        const legacyAccounts = new Map<string, string>();
+        const masked = s.profiles.map(p => {
+          const identity = JSON.stringify([p.provider, p.baseURL || '', p.apiKey]);
+          if (!legacyAccounts.has(identity)) legacyAccounts.set(identity, `local:${p.id}`);
+          return {
+            ...p,
+            accountId: p.accountId || legacyAccounts.get(identity),
+            apiKey: maskKey(p.apiKey),
+            maxThinkingLevel: maxThinkingLevel(p.provider, p.model, p.reasoningLevels),
+            thinkingWire: thinkingWire(p.provider, p.model, p.reasoningLevels),
+            supportsFastMode: profileSupportsFastMode(p),
+          };
+        });
         jsonReply(res, 200, {
           profiles: masked,
           defaultUserAgent: CODEX_COMPAT_USER_AGENT,
@@ -4754,6 +4955,9 @@ ${recentMemories}
             if (profile.reasoningLevels === undefined) profile.reasoningLevels = s.profiles[idx].reasoningLevels;
             if (profile.fastModeDefault === undefined) profile.fastModeDefault = s.profiles[idx].fastModeDefault;
             if (profile.providerName === undefined) profile.providerName = s.profiles[idx].providerName;
+            if (profile.accountId === undefined) profile.accountId = s.profiles[idx].accountId;
+            if (profile.accountName === undefined) profile.accountName = s.profiles[idx].accountName;
+            if (profile.mixrouterProviderId === undefined) profile.mixrouterProviderId = s.profiles[idx].mixrouterProviderId;
             s.profiles[idx] = profile;
           }
           else s.profiles.push(profile);
@@ -4765,6 +4969,10 @@ ${recentMemories}
             : undefined;
           profile.fastModeDefault = profile.fastModeDefault === true && profileSupportsFastMode(profile);
           profile.providerName = typeof profile.providerName === 'string' ? profile.providerName.trim().slice(0, 128) || undefined : undefined;
+          for (const field of ['accountId', 'accountName', 'mixrouterProviderId'] as const) {
+            const value = profile[field];
+            profile[field] = typeof value === 'string' ? value.trim().slice(0, 200) || undefined : undefined;
+          }
           if (!s.activeProfileId) s.activeProfileId = profile.id;
           const incomingRates = profile.tokenPrice as Partial<TokenPrice> | null | undefined;
           if (incomingRates && typeof incomingRates === 'object') {
@@ -4873,6 +5081,24 @@ ${recentMemories}
     }
 
     // ===== Context compaction ceiling (auto / 128K / 256K / 384K / 768K / 1M) =====
+    if (url.pathname === '/api/memory' || url.pathname === '/api/memory/sync') {
+      if (!desktopAuthenticated) throw new HttpError(403, '记忆管理仅限本机桌面会话。');
+      const body = req.method === 'GET' ? {} : JSON.parse(await readBody(req) || '{}');
+      const sessionId = String(url.searchParams.get('sessionId') || body.sessionId || loadSessionStore().activeSessionId || '');
+      const session = loadSessionStore().sessions.find(item => item.id === sessionId);
+      if (!session || session.botId) throw new HttpError(400, '请选择一个普通或自然聊天会话。');
+      const memory = memoryForSession(sessionId);
+      await memory.initialize();
+      if (url.pathname.endsWith('/sync') && req.method === 'POST') {
+        await memory.enqueue(sessionId, loadMessages(sessionId));
+        await memory.drain(sessionId);
+      } else if (req.method === 'DELETE') {
+        await memory.store.forget(String(body.id || ''), body.expectedRevision);
+      } else if (req.method !== 'GET') throw new HttpError(405, '请求方法无效。');
+      jsonReply(res, 200, { ...memory.status(), factsList: memory.store.list(), automatic: true, recall: 'lexical-and-model-semantic', recallLimit: null });
+      return;
+    }
+
     if (url.pathname === '/api/context-compaction') {
       if (req.method === 'GET') {
         jsonReply(res, 200, contextCompactionSettings());
@@ -5240,6 +5466,7 @@ export function getServerCredentials(server: http.Server): { token: string; logi
 export function startServer(port: number = PORT, autoOpen: boolean = true, host: string = '127.0.0.1', options: { trustLoopback?: boolean } = {}): Promise<http.Server> {
   return new Promise((resolve, reject) => {
     if (!['127.0.0.1', '::1', 'localhost'].includes(host)) { reject(new Error('Desktop listener must use loopback; use the HTTPS mobile bridge for LAN.')); return; }
+    restoreRequestModelDefaults();
     backfillSessionContexts();
     const repairedTurns = markInterruptedTurns(WORKSPACE_DIR, messageStore);
     // Repairs conversations written while the prompt was being stored twice.
@@ -5249,12 +5476,14 @@ export function startServer(port: number = PORT, autoOpen: boolean = true, host:
     const srv = createServer(auth);
     serverAuth.set(srv, auth);
     srv.once('error', reject);
-    srv.once('close', () => { taskScheduler.stop(); closeDesktopHelpers(); void terminalManager.shutdown(); void shellSessions.shutdown(); });
+    srv.once('close', () => { taskScheduler.stop(); closeDesktopHelpers(); void terminalManager.shutdown(); void shellSessions.shutdown();
+      for (const memory of managedMemories.values()) memory.close(); managedMemories.clear(); automaticWebDAV.close(); });
     srv.listen(port, host, () => {
       const actualPort = typeof srv.address() === 'object' && srv.address() ? (srv.address() as { port: number }).port : port;
       if (!mobileBridge.isEnabled()) mobileBridge.setPort(0);
       localApiEndpoint = { baseUrl: `http://${host}:${actualPort}`, token: auth.token };
       taskScheduler.start();
+      void resumeManagedMemories().catch(error => console.error('[iExA memory] Startup recovery:', error.message));
       // Re-arm any natural-chat pulse that was running when the process last
       // stopped. Without this a restart silently ended the run until the user
       // happened to send another message.

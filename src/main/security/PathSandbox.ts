@@ -10,6 +10,8 @@ export interface PathPolicy {
   writable?: boolean;
   mode?: PathMode;
   roots?: readonly string[];
+  /** Canonical directories authorized only when writable is explicitly false. */
+  readOnlyRoots?: readonly string[];
   permissionMode?: 'plan' | 'ask' | 'risk' | 'full';
 }
 
@@ -87,6 +89,17 @@ function* resolvePolicy(input: string, policy: PathPolicy): Generator<Operation,
       validatePath(realRoot, false);
       if (!((yield { kind: 'stat', path: realRoot }) as fs.Stats).isDirectory()) reject('PATH_ROOT', 'Scope root is not a directory.');
       if (contains(realRoot, resolved)) allowed = true;
+    }
+    if (!allowed && policy.writable === false) {
+      for (const root of policy.readOnlyRoots || []) {
+        validatePath(root, false);
+        const authorizedRoot = path.resolve(root);
+        const realRoot = yield* canonical(authorizedRoot, false);
+        validatePath(realRoot, false);
+        if (path.relative(authorizedRoot, realRoot) !== '') reject('PATH_ROOT', 'Read-only root identity changed after authorization.');
+        if (!((yield { kind: 'stat', path: realRoot }) as fs.Stats).isDirectory()) reject('PATH_ROOT', 'Read-only root is not a directory.');
+        if (contains(realRoot, resolved)) allowed = true;
+      }
     }
     if (!allowed) reject('PATH_OUTSIDE', 'Path is outside the authorized roots.');
   }
