@@ -5,10 +5,13 @@ model inference requests through MixRouter's `/v1/passthrough` endpoint.
 This requires a MixRouter build with passthrough support.
 
 iExA continues to select the provider, API key, model, reasoning settings and
-service tier. MixRouter compresses eligible inline images using its existing
-image compression setting and forwards the response stream unchanged.
-Passthrough does not select a different model, prune history, compact context
-or retry upstream calls. iExA's existing retry behavior remains in control.
+service tier. MixRouter applies its existing historical-image retention
+settings, then compresses retained inline images and forwards the response
+stream unchanged. With `keep_last_turns: 1`, the current and previous user
+turns keep their images and older eligible images become text placeholders.
+iExA's original conversation attachments remain unchanged.
+Passthrough does not select a different model, compact text context or retry
+upstream calls. iExA's existing retry behavior remains in control.
 Profiles already pointing at the same MixRouter origin use their original path.
 
 An unset variable keeps the existing direct transport. The relay address must
