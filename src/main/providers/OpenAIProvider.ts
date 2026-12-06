@@ -6,7 +6,7 @@ import { ProviderError } from './ProviderError';
 // Uses OpenAI Chat Completions API with SSE streaming + tool calls
 // =============================================================================
 
-import { AgentMessage, AgentToolDefinition, AgentStreamEvent, AgentStopReason, LLMUsage, ProviderConfig, toolParamSchema } from './types';
+import { AgentMessage, AgentToolDefinition, AgentStreamEvent, AgentStopReason, LLMUsage, ProviderConfig, ProviderTurnContext, toolParamSchema } from './types';
 import { fetchWithRetry, readSSEFrames } from './stream-utils';
 import { isGlm53FlashModel, isGptReasoningModel } from './ModelCapabilities';
 
@@ -21,6 +21,7 @@ export class OpenAIProvider {
   /** True only after server-side model/endpoint capability validation. */
   private fastMode: boolean;
   private apiMode: 'chat_completions' | 'responses';
+  private readonly promptCacheKey?: string;
   /** Cache per-provider/model wire capability after a gateway rejects an
    * optional reasoning field. This prevents repeating a known-bad request. */
   private reasoningWireMode: 'full' | 'effort_only' | 'plain' = 'full';
@@ -36,6 +37,7 @@ export class OpenAIProvider {
     this.reasoningLevels = config.reasoningLevels;
     this.fastMode = config.fastMode === true;
     this.apiMode = config.apiMode === 'responses' ? 'responses' : 'chat_completions';
+    this.promptCacheKey = config.promptCacheKey;
   }
 
   async *streamMessage(
@@ -44,9 +46,10 @@ export class OpenAIProvider {
     tools: AgentToolDefinition[],
     maxTokens: number = 64000,
     signal?: AbortSignal,
+    turnContext?: ProviderTurnContext,
   ): AsyncGenerator<AgentStreamEvent> {
     if (this.apiMode === 'responses') {
-      yield* this.streamResponses(messages, systemPrompt, tools, maxTokens, signal);
+      yield* this.streamResponses(messages, systemPrompt, tools, maxTokens, signal, turnContext);
       return;
     }
     yield* this.streamChatCompletions(messages, systemPrompt, tools, maxTokens, signal);
@@ -69,6 +72,7 @@ export class OpenAIProvider {
       stream: true,
       stream_options: { include_usage: true },
     };
+    if (this.promptCacheKey) body.prompt_cache_key = this.promptCacheKey;
 
     // iOS-style thinking / reasoning effort for OpenAI-compatible APIs
     // (o-series, GPT-5, Grok reasoning, many Chinese reverse proxies)
@@ -376,6 +380,7 @@ export class OpenAIProvider {
     tools: AgentToolDefinition[],
     maxTokens: number,
     signal?: AbortSignal,
+    turnContext?: ProviderTurnContext,
   ): AsyncGenerator<AgentStreamEvent> {
     const body: Record<string, unknown> = {
       model: this.model,
@@ -384,6 +389,7 @@ export class OpenAIProvider {
       store: false,
       parallel_tool_calls: true,
     };
+    if (this.promptCacheKey) body.prompt_cache_key = this.promptCacheKey;
     if (systemPrompt) body.instructions = systemPrompt;
     if (maxTokens > 0) body.max_output_tokens = maxTokens;
     if (this.fastMode) body.service_tier = 'priority';
@@ -395,10 +401,13 @@ export class OpenAIProvider {
       body.tool_choice = 'auto';
     }
 
+    const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.apiKey}`,
+      ...(this.promptCacheKey ? { 'session-id': this.promptCacheKey } : {}),
+      ...(turnContext?.responsesTurnState ? { 'x-codex-turn-state': turnContext.responsesTurnState } : {}) };
     let response = await fetchWithRetry(`${this.apiBaseURL()}/responses`, {
       method: 'POST',
       userAgent: this.userAgent,
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.apiKey}` },
+      headers,
       body: JSON.stringify(body),
       signal,
     });
@@ -409,7 +418,7 @@ export class OpenAIProvider {
         response = await fetchWithRetry(`${this.apiBaseURL()}/responses`, {
           method: 'POST',
           userAgent: this.userAgent,
-          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.apiKey}` },
+          headers,
           body: JSON.stringify(body),
           signal,
         });
@@ -423,6 +432,10 @@ export class OpenAIProvider {
       }
     }
 
+    if (turnContext && !turnContext.responsesTurnState) {
+      const state = response.headers.get('x-codex-turn-state');
+      if (state) turnContext.responsesTurnState = state;
+    }
     const reader = response.body?.getReader();
     if (!reader) throw new Error('No response body');
     let startedText = false;
@@ -608,7 +621,7 @@ export class OpenAIProvider {
 
   private convertResponsesTools(tools: AgentToolDefinition[]): Record<string, unknown>[] {
     return tools.map((tool) => ({
-      type: 'function', name: tool.name, description: tool.description,
+      type: 'function', name: tool.name, description: tool.description, strict: false,
       parameters: tool.inputSchema || { type: 'object', properties: Object.fromEntries(Object.entries(tool.parameters).map(([key, param]) => [key, toolParamSchema(param, true)])), required: tool.required, additionalProperties: false },
     }));
   }

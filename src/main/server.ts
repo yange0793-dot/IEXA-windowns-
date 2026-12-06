@@ -229,7 +229,7 @@ function memoryForSession(sessionId: string, natural?: boolean): ManagedMemory {
   let memory = managedMemories.get(root);
   if (!memory) {
     memory = new ManagedMemory(root, {
-      provider: id => {
+      provider: (id, operation) => {
         const profile = profileForSession(id);
         if (!profile?.apiKey) return null;
         const selected = loadSessionStore().sessions.find(item => item.id === id);
@@ -238,9 +238,15 @@ function memoryForSession(sessionId: string, natural?: boolean): ManagedMemory {
           baseURL: profile.baseURL || undefined, thinkingLevel: getThinkingLevel(),
           reasoningLevels: profile.reasoningLevels,
           fastMode: selected?.fastModeEnabled === true && profileSupportsFastMode(profile),
+          promptCacheKey: `iexa-memory:${crypto.createHash('sha256').update(root).digest('hex').slice(0, 16)}:${operation}`,
           apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions' });
       },
-      onUsage: (id, usage) => { const profile = profileForSession(id); if (profile) recordTokenUsage(profile, usage); },
+      onUsage: (id, usage, operation) => {
+        const profile = profileForSession(id);
+        if (profile) recordTokenUsage(profile, usage);
+        try { new TraceStore(TRACES_DIR).append(id, [{ at: Date.now(), name: 'memory_provider_usage', data: { operation, model: profile?.model, ...usage } }]); }
+        catch (error) { console.error('[iExA memory trace]', (error as Error).message); }
+      },
       onError: error => console.error('[iExA memory]', error.message),
     });
     managedMemories.set(root, memory);
@@ -1897,6 +1903,7 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
     reasoningLevels: profile.reasoningLevels,
     fastMode: useFastMode,
     apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions',
+    promptCacheKey: `iexa:${sessionId}`,
   });
 
   // Tools run in this conversation's bound project. The global project only

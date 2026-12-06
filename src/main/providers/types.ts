@@ -137,6 +137,11 @@ export interface ToolExecutionResult {
 
 export type ProviderType = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'xai' | 'deepseek' | 'custom';
 
+/** Routing state belongs to one user turn, including tool steps and resumes. */
+export interface ProviderTurnContext {
+  responsesTurnState?: string;
+}
+
 export interface ProviderConfig {
   /** Per-profile model API User-Agent; empty uses the Codex-compatible default. */
   userAgent?: string;
@@ -153,6 +158,8 @@ export interface ProviderConfig {
   fastMode?: boolean;
   /** OpenAI-compatible request envelope selected by the model profile. */
   apiMode?: 'chat_completions' | 'responses' | 'anthropic_messages';
+  /** Stable request affinity across turns and provider re-creation. */
+  promptCacheKey?: string;
 }
 
 export interface ModelInfo {

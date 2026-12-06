@@ -3,7 +3,7 @@
 // Mirrors iOS ProviderFactory.swift + LLMProviderFactory
 // =============================================================================
 
-import { ProviderConfig, AgentMessage, AgentToolDefinition, AgentStreamEvent } from './types';
+import { ProviderConfig, AgentMessage, AgentToolDefinition, AgentStreamEvent, ProviderTurnContext } from './types';
 import { AnthropicProvider } from './AnthropicProvider';
 import { OpenAIProvider } from './OpenAIProvider';
 import { GeminiProvider } from './GeminiProvider';
@@ -19,6 +19,7 @@ export interface LLMProvider {
     tools: AgentToolDefinition[],
     maxTokens?: number,
     signal?: AbortSignal,
+    turnContext?: ProviderTurnContext,
   ): AsyncGenerator<AgentStreamEvent>;
 }
 

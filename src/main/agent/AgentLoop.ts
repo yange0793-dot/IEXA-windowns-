@@ -13,6 +13,7 @@ import {
   AgentLoopCallbacks,
   ToolExecutionResult,
   LLMUsage,
+  ProviderTurnContext,
 } from '../providers/types';
 import { LLMProvider } from '../providers/ProviderFactory';
 import { ToolRuntime } from '../runtime/ToolRuntime';
@@ -190,6 +191,7 @@ export class AgentLoop {
   private agentHistory: AgentMessage[] = [];
   private isCancelled = false;
   private callbacks: AgentLoopCallbacks | null = null;
+  private providerTurnContext: ProviderTurnContext = {};
   /** Durable per-session anchors supplied by the server after rehydration. */
   private sessionContext = '';
   /** Current recall belongs only to provider requests, never durable history. */
@@ -432,9 +434,8 @@ export class AgentLoop {
   /**
    * What she has written down, handed to natural chat as its only companion.
    *
-   * Her persona is the whole system prompt; the app contributes nothing else. The
-   * memory log is the one exception, because forgetting him is the one failure the
-   * persona cannot describe its way out of.
+   * Notes travel at the request tail, separately from her stable persona and
+   * durable history, so correction and forgetting do not rewrite the prefix.
    */
   setNaturalMemory(memory: string | null | undefined): void {
     this.naturalMemory = typeof memory === 'string' ? memory.trim() : '';
@@ -629,6 +630,7 @@ export class AgentLoop {
     this.callbacks = callbacks;
     this.isCancelled = false;
     if (!resuming) {
+      this.providerTurnContext = {};
       this.generationMs = 0;
       this.firstTokenMs = 0;
       this.progress = { displayText: '', turnCount: 0 };
@@ -729,7 +731,7 @@ export class AgentLoop {
       this.config.skillFragment, this.config.systemSkillFragment, this.config.pluginSystemFragment,
     ].filter(Boolean).join('\n\n');
     const personaPrompt = this.config.naturalChat === true
-      ? [NATURE_LOVE_PROMPT, naturalToolPrompt, this.naturalMemory].filter(Boolean).join('\n\n')
+      ? [NATURE_LOVE_PROMPT, naturalToolPrompt].filter(Boolean).join('\n\n')
       : baseSystemPrompt;
     // Prefix stability (prompt caching): indexes that drift between turns
     // (root-session anchors) must not sit in the system prompt — a changed
@@ -817,16 +819,10 @@ export class AgentLoop {
       // toolUse → toolResult → user, never a splice inside a step.
       this.drainPendingSteers();
       const messages = [...this.agentHistory];
-      if (this.config.naturalChat !== true && this.recalledMemory) {
-        // Keep recall on a request copy; history and tool-result messages retain
-        // their original contents and provider protocol structure.
-        for (let index = messages.length - 1; index >= 0; index--) {
-          const message = messages[index];
-          if (message.role !== 'user' || message.parts.some(part => part.type === 'toolResult')) continue;
-          messages[index] = { ...message, parts: [{ type: 'text', text: this.recalledMemory }, ...message.parts] };
-          break;
-        }
-      }
+      const memory = this.config.naturalChat === true ? this.naturalMemory : this.recalledMemory;
+      // Changing request-only notes must never rewrite an earlier user message
+      // or the system prompt. Keep all completed tool pairs before this tail.
+      if (memory) messages.push({ role: 'user', parts: [{ type: 'text', text: memory }] });
 
       // A steer aborts only this completion, never the turn: the text already
       // said is kept, the partial answer is not executed, and the next loop
@@ -853,6 +849,7 @@ export class AgentLoop {
           tools,
           this.config.maxTokens || this.config.provider.defaultMaxTokens,
           streamSignal,
+          this.providerTurnContext,
         );
 
         const iterator = stream[Symbol.asyncIterator]();

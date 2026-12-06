@@ -15,9 +15,9 @@ const latestRequest = messages => messages.findLast(message => message.role === 
   && !message.parts.some(part => part.type === 'toolResult'));
 
 function assertRecall(request, memory) {
-  const user = latestRequest(request.messages);
-  assert.ok(user, 'a real user request is retained');
-  assert.deepEqual(user.parts[0], { type: 'text', text: memory });
+  const user = request.messages.at(-1);
+  assert.equal(user.role, 'user');
+  assert.deepEqual(user.parts, [{ type: 'text', text: memory }], 'recall is a separate request-only tail');
   assert.equal(request.messages.flatMap(message => message.parts)
     .filter(part => part.type === 'text' && part.text === memory).length, 1, 'recall appears exactly once');
   assert.ok(!request.system.includes(memory), 'recall does not change the system prompt');
@@ -26,20 +26,20 @@ function assertRecall(request, memory) {
 function fixture(t, respond = async function* () {
   yield { type: 'textDelta', text: 'GENERIC_REPLY' };
   yield { type: 'done', stopReason: 'endTurn' };
-}) {
+}, config = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'iexa-ephemeral-memory-'));
   const requests = [];
   const events = { errors: [], cancelled: 0, done: [], paused: 0, compacted: [], results: [] };
   const provider = { name: 'fixture', model: 'fixture', defaultMaxTokens: 2048,
-    async *streamMessage(messages, system) {
-      const request = { messages, system, summary: system === SUMMARY_SYSTEM };
+    async *streamMessage(messages, system, _tools, _maxTokens, _signal, turnContext) {
+      const request = { messages, system, summary: system === SUMMARY_SYSTEM, turnContext };
       requests.push(request);
       yield* respond(request);
     },
   };
   const runtime = new AgentRuntime({ sessionId: 'ephemeral-memory', provider,
     workspaceDir: root, memoryDir: path.join(root, 'memory'), memoryEnabled: false,
-    permissionMode: 'full', contextWindow: 200000, maxTokens: 2048 });
+    permissionMode: 'full', contextWindow: 200000, maxTokens: 2048, ...config });
   t.after(async () => {
     runtime.cancel();
     await runtime.settleBackground();
@@ -80,10 +80,10 @@ test('two turns replace recalled memory and forgetting clears it without changin
   f.runtime.setRecalledMemory(correctedMemory);
   await f.run('SECOND_USER_REQUEST');
   assertRecall(f.requests[1], correctedMemory);
+  assert.notEqual(f.requests[1].turnContext, f.requests[0].turnContext, 'a new user turn gets fresh routing state');
   assert.doesNotMatch(allText(f.requests[1].messages), /EPHEMERAL_OLD_FACT/);
-  assert.notEqual(f.requests[1].messages[0], f.requests[0].messages[0], 'the original user message was cloned for the first request');
-  assert.deepEqual(f.requests[1].messages[0].parts, f.requests[0].messages[0].parts.slice(1),
-    'history keeps the original durable anchors, request and attachment without the recall prefix');
+  assert.deepEqual(f.requests[1].messages[0], f.requests[0].messages[0],
+    'history retains the exact prior user message without rewriting its cached prefix');
 
   f.runtime.setRecalledMemory('');
   await f.run('THIRD_USER_REQUEST_AFTER_FORGET');
@@ -93,7 +93,29 @@ test('two turns replace recalled memory and forgetting clears it without changin
   assert.match(f.runtime.contextSnapshot(), /DURABLE_SESSION_ANCHOR/);
   assert.match(f.runtime.contextSnapshot(), /ATTACHMENT_CONTENT/);
   assert.equal(JSON.stringify(f.requests[0]), sentFirst, 'later turns never mutate an earlier provider request');
+  assert.deepEqual(f.requests[1].messages.slice(0, f.requests[0].messages.length - 1), f.requests[0].messages.slice(0, -1),
+    'every stable message before the request-only tail remains eligible for prefix reuse');
   for (const request of f.requests) assert.doesNotMatch(request.system, /EPHEMERAL_OLD_FACT|EPHEMERAL_CORRECTED_FACT/);
+});
+
+test('natural memory changes and forgetting preserve the persona and earlier history', async t => {
+  const f = fixture(t, undefined, { naturalChat: true });
+  f.runtime.setNaturalMemory('NATURAL_MEMORY_OLD');
+  await f.run('FIRST_NATURAL_REQUEST');
+  const first = f.requests[0];
+  assertRecall(first, 'NATURAL_MEMORY_OLD');
+  f.runtime.setNaturalMemory('NATURAL_MEMORY_CORRECTED');
+  await f.run('SECOND_NATURAL_REQUEST');
+  const second = f.requests[1];
+  assertRecall(second, 'NATURAL_MEMORY_CORRECTED');
+  assert.equal(second.system, first.system, 'memory updates do not change the natural persona prefix');
+  assert.deepEqual(second.messages.slice(0, first.messages.length - 1), first.messages.slice(0, -1));
+  assert.doesNotMatch(allText(second.messages), /NATURAL_MEMORY_OLD/);
+  f.runtime.setNaturalMemory('');
+  await f.run('THIRD_NATURAL_REQUEST');
+  assert.equal(f.requests[2].system, first.system);
+  assert.doesNotMatch(allText(f.requests[2].messages), /NATURAL_MEMORY_/);
+  assert.doesNotMatch(f.runtime.contextSnapshot(), /NATURAL_MEMORY_/);
 });
 
 test('tool steps and continue refresh recall once on the real user request while preserving all tool-result messages', async t => {
@@ -132,6 +154,8 @@ test('tool steps and continue refresh recall once on the real user request while
   await f.run('', { tools, continueTurn: true });
   assert.equal(f.requests.length, 3);
   assertRecall(f.requests[2], continuedMemory);
+  assert.equal(f.requests[0].turnContext, f.requests[1].turnContext);
+  assert.equal(f.requests[1].turnContext, f.requests[2].turnContext, 'pause and continue preserve the original turn routing state');
   assert.doesNotMatch(allText(f.requests[2].messages), /EPHEMERAL_TOOL_INITIAL|EPHEMERAL_TOOL_UPDATED/);
   assert.deepEqual(f.events.done, ['endTurn']);
   assert.equal(f.events.results.length, 2);
@@ -143,7 +167,7 @@ test('tool steps and continue refresh recall once on the real user request while
   assert.equal(resultMessages(f.requests[2]).length, 2);
   for (const request of f.requests) {
     assert.equal(request.messages.filter(message => message.role === 'user'
-      && !message.parts.some(part => part.type === 'toolResult')).length, 1, 'continue reuses the original user request');
+      && !message.parts.some(part => part.type === 'toolResult')).length, 2, 'continue retains one original user request plus the ephemeral tail');
     for (const message of resultMessages(request)) {
       assert.equal(message.role, 'user');
       assert.equal(message.parts.length, 1);

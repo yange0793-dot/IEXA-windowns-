@@ -14,13 +14,14 @@ const frame = (payload) => 'data: ' + JSON.stringify(payload) + '\n\n';
 const done = 'data: [DONE]\n\n';
 const input = [{ role: 'user', parts: [{ type: 'text', text: '你好' }] }];
 
-async function fixture(t, body) {
+async function fixture(t, body, responseHeaders = {}) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
     let source = '';
     for await (const chunk of req) source += chunk;
-    requests.push({ path: req.url, body: JSON.parse(source) });
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    requests.push({ path: req.url, headers: req.headers, body: JSON.parse(source) });
+    res.writeHead(200, { 'content-type': 'text/event-stream',
+      ...(typeof responseHeaders === 'function' ? responseHeaders(requests.length) : responseHeaders) });
     res.end(body);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -28,9 +29,9 @@ async function fixture(t, body) {
   return { baseURL: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
-async function usageEvents(provider) {
+async function usageEvents(provider, turnContext) {
   const events = [];
-  for await (const event of provider.streamMessage(input, 'system', [], 4096)) events.push(event);
+  for await (const event of provider.streamMessage(input, 'system', [], 4096, undefined, turnContext)) events.push(event);
   return events;
 }
 
@@ -84,4 +85,45 @@ test('a cache hint larger than the prompt cannot exceed the prompt budget', asyn
   const usage = (await usageEvents(new OpenAIProvider({ model: 'relay-model', apiKey: 'k', baseURL: f.baseURL, thinkingLevel: 'off' })))
     .find(event => event.type === 'usage').usage;
   assert.deepEqual(usage, { inputTokens: 300, outputTokens: 2, cacheReadInputTokens: 300 });
+});
+
+test('stable affinity reaches both OpenAI protocols and survives provider recreation', async t => {
+  const f = await fixture(t, frame({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 1 } })
+    + frame({ type: 'response.completed', response: { usage: { input_tokens: 1000, output_tokens: 1 } } }) + done);
+  const config = { model: 'fixture', apiKey: 'fixture', baseURL: f.baseURL,
+    thinkingLevel: 'off', promptCacheKey: 'iexa:stable-session' };
+  for (const apiMode of ['chat_completions', 'responses']) {
+    await usageEvents(new OpenAIProvider({ ...config, apiMode }));
+    await usageEvents(new OpenAIProvider({ ...config, apiMode }));
+  }
+  assert.equal(f.requests.length, 4);
+  assert.ok(f.requests.every(request => request.body.prompt_cache_key === config.promptCacheKey));
+  assert.equal(f.requests[0].headers['session-id'], undefined);
+  assert.equal(f.requests[2].headers['session-id'], config.promptCacheKey,
+    'Responses cache affinity carries the same identity in the HTTP header and body');
+  assert.equal(f.requests[3].headers['session-id'], config.promptCacheKey);
+  assert.deepEqual(f.requests[0].body, f.requests[1].body);
+  assert.deepEqual(f.requests[2].body, f.requests[3].body);
+  await usageEvents(new OpenAIProvider({ ...config, promptCacheKey: undefined }));
+  assert.equal('prompt_cache_key' in f.requests[4].body, false);
+});
+
+test('Responses routing state stays within its turn across tools and provider recreation', async t => {
+  const f = await fixture(t, frame({ type: 'response.completed', response: { usage: { input_tokens: 1000, output_tokens: 1 } } }),
+    index => ({ 'x-codex-turn-state': 'routing-' + index }));
+  const config = { model: 'fixture', apiKey: 'fixture', baseURL: f.baseURL,
+    thinkingLevel: 'off', apiMode: 'responses', promptCacheKey: 'iexa:stable-session' };
+  const provider = new OpenAIProvider(config);
+  const firstTurn = {}, concurrentTurn = {};
+  await usageEvents(provider, firstTurn);
+  await usageEvents(provider, concurrentTurn);
+  await usageEvents(new OpenAIProvider(config), firstTurn);
+  await usageEvents(provider, concurrentTurn);
+  await usageEvents(provider, {});
+  await usageEvents(provider);
+  assert.deepEqual(f.requests.map(request => request.headers['x-codex-turn-state']),
+    [undefined, undefined, 'routing-1', 'routing-2', undefined, undefined]);
+  assert.equal(firstTurn.responsesTurnState, 'routing-1', 'later responses do not replace the first turn token');
+  assert.equal(concurrentTurn.responsesTurnState, 'routing-2');
+  assert.ok(f.requests.every(request => request.headers['session-id'] === config.promptCacheKey));
 });

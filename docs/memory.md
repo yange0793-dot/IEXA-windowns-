@@ -22,6 +22,22 @@ recall. Memory calls are included in the ordinary token accounting.
 Recalled notes are attached to a copy of the current model request. They do not
 enter accumulated agent history or compaction summaries, so a later correction
 or forgetting removes the old recalled snapshot from subsequent requests.
+Both ordinary and natural-chat recall use a separate message at the request tail;
+earlier messages and the persona prompt remain unchanged. Semantic selection puts
+the shared fact catalog before the changing query. OpenAI-compatible requests use
+stable cache keys, separated between chat, extraction and recall. Responses also
+sends the same identity in the `session-id` header, matching Codex cache affinity.
+Responses also replays the upstream `x-codex-turn-state` token during tool steps
+and resumed work within one user turn. A new user turn gets fresh routing state;
+the token is not persisted or shared between concurrent turns.
+
+Background extraction has one worker per store. A failed extraction pauses its
+automatic queue, including after restart; new chat turns do not silently retry
+the failed billable request. Explicit memory sync retries the saved evidence.
+The model request deadline is ten minutes instead of two, retaining the selected
+model, effort and output limit. `automaticPaused` exposes this state in the memory
+API. Memory usage is also recorded as `memory_provider_usage` in session traces,
+with `extract` or `recall` separate from ordinary chat usage.
 
 `managed-memory.json` stores stable IDs, revisions, aliases and source pointers.
 Only active current revisions enter recall. Corrections require the current

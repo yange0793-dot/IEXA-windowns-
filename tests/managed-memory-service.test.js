@@ -19,15 +19,16 @@ function fixture(t) {
   });
   return {
     root, usage, errors, providerSessions,
-    async open(selectProvider = () => null) {
+    async open(selectProvider = () => null, options = {}) {
       const service = new ManagedMemory(root, {
         autoStart: false,
-        provider(sessionId) {
+        provider(sessionId, operation) {
           providerSessions.push(sessionId);
-          return selectProvider(sessionId);
+          return selectProvider(sessionId, operation);
         },
         onUsage: (sessionId, value) => usage.push({ sessionId, usage: value }),
         onError: error => errors.push(error),
+        ...options,
       });
       services.push(service);
       await service.initialize();
@@ -44,9 +45,9 @@ function fakeProvider(respond) {
       const operation = system.includes('IEXA_MEMORY_EXTRACT') ? 'extract'
         : system.includes('IEXA_MEMORY_RECALL') ? 'recall' : null;
       assert.ok(operation, 'memory calls must identify their operation');
-      const text = messages.flatMap(message => message.parts)
-        .filter(part => part.type === 'text').map(part => part.text).join('\n');
-      const call = { operation, input: JSON.parse(text), signal };
+      const input = Object.assign({}, ...messages.map(message => JSON.parse(message.parts
+        .filter(part => part.type === 'text').map(part => part.text).join(''))));
+      const call = { operation, input, messages, signal };
       calls.push(call);
       const result = JSON.stringify(await respond(call));
       const middle = Math.floor(result.length / 2);
@@ -67,6 +68,68 @@ function pending(service) {
   assert.equal(typeof value, 'number', 'status().pending must expose the pending work count');
   return value;
 }
+
+test('automatic extraction has one in-flight worker and a failure stays paused after enqueue and restart', async t => {
+  const f = fixture(t);
+  let rejectRequest;
+  let calls = 0;
+  const provider = { name: 'fixture', model: 'fixture', defaultMaxTokens: 8192,
+    async *streamMessage() {
+      calls++;
+      await new Promise((_resolve, reject) => { rejectRequest = reject; });
+      yield { type: 'done', stopReason: 'endTurn' };
+    },
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
+  const memory = await f.open(() => provider, { autoStart: true });
+  await memory.enqueue('worker', [{ role: 'user', content: 'first evidence', timestamp: 1 }]);
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.equal(calls, 1);
+  await memory.enqueue('worker', [{ role: 'user', content: 'second evidence', timestamp: 2 }]);
+  t.mock.timers.tick(2000);
+  await settle();
+  assert.equal(calls, 1, 'enqueue must not queue another worker behind an in-flight request');
+  rejectRequest(new Error('fixture interrupted paid response'));
+  await settle();
+  assert.equal(memory.status().automaticPaused, true);
+  assert.equal(memory.status().jobs.filter(job => job.attempts === 1).length, 1,
+    'only the actual failed job is counted even when newer evidence was enqueued');
+  await memory.enqueue('worker', [{ role: 'user', content: 'third evidence', timestamp: 3 }]);
+  t.mock.timers.tick(10 * 60_000);
+  await settle();
+  assert.equal(calls, 1, 'failure and new chat evidence must not restart a paid request');
+  memory.close();
+  const resumed = fakeProvider(() => ({ facts: [] }));
+  const reopened = await f.open(() => resumed, { autoStart: true });
+  t.mock.timers.tick(10 * 60_000);
+  await settle();
+  assert.equal(resumed.calls.length, 0, 'restart keeps the failed automatic queue paused');
+  await reopened.drain('worker');
+  assert.equal(reopened.status().pending, 0, 'explicit sync still processes saved evidence');
+  assert.equal(reopened.status().automaticPaused, false);
+});
+
+test('memory requests use a ten-minute deadline and stable catalog prefix', async t => {
+  const f = fixture(t);
+  const deadlines = [];
+  t.mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return new AbortController().signal; });
+  const provider = fakeProvider(({ operation, input }) => operation === 'extract'
+    ? { facts: [fact(input.sources[0], 'language', 'Chinese', 'Chinese')] }
+    : { ids: [] });
+  const operations = [];
+  const memory = await f.open((sessionId, operation) => { operations.push(operation); return provider; });
+  await memory.enqueue('catalog', [{ role: 'user', content: 'Chinese', timestamp: 1 }]);
+  await memory.drain('catalog');
+  await memory.recall('first query', 'catalog');
+  await memory.recall('second query', 'catalog');
+  assert.deepEqual(deadlines, [600000, 600000, 600000]);
+  assert.deepEqual(operations, ['extract', 'recall', 'recall']);
+  const requests = provider.calls.filter(call => call.operation === 'recall');
+  assert.deepEqual(requests[0].messages[0], requests[1].messages[0], 'the shared fact catalog is a stable complete message');
+  assert.notDeepEqual(requests[0].messages[1], requests[1].messages[1]);
+});
 
 async function expectPendingFailure(service, sessionId) {
   await assert.rejects(service.drain(sessionId));

@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import { JsonStore } from '../persistence/JsonStore';
 import { ChatMessage } from '../session/ChatMessage';
 import { LLMProvider } from '../providers/ProviderFactory';
-import { LLMUsage } from '../providers/types';
+import { AgentMessage, LLMUsage } from '../providers/types';
 import { ManagedMemoryStore, MemoryFact, MemorySource, MemoryInput } from './ManagedMemoryStore';
 
 interface ExtractionJob { id: string; sessionId: string; sources: MemorySource[]; attempts: number; error?: string; }
@@ -16,9 +16,10 @@ interface MemoryWork {
   lastExtraction?: { at: number; sessionId: string; facts: number; model: string };
   lastRecall?: { at: number; sessionId: string; ids: string[]; mode: 'hybrid' | 'lexical' | 'empty'; error?: string };
 }
+export type MemoryOperation = 'extract' | 'recall';
 export interface ManagedMemoryOptions {
-  provider: (sessionId: string) => LLMProvider | null;
-  onUsage?: (sessionId: string, usage: LLMUsage) => void;
+  provider: (sessionId: string, operation: MemoryOperation) => LLMProvider | null;
+  onUsage?: (sessionId: string, usage: LLMUsage, operation: MemoryOperation) => void;
   onError?: (error: Error) => void;
   autoStart?: boolean;
 }
@@ -76,6 +77,7 @@ export class ManagedMemory {
   private readonly work: JsonStore<MemoryWork>;
   private ready?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
+  private background?: Promise<void>;
   private controller = new AbortController();
   private closed = false;
 
@@ -127,14 +129,20 @@ export class ManagedMemory {
   }
 
   private schedule(delay = 1000): void {
-    if (this.closed || this.timer || this.options.autoStart === false) return;
+    if (this.closed || this.timer || this.background || this.options.autoStart === false) return;
+    const state = this.read();
+    // A failed billable request needs an explicit sync, not another paid loop.
+    if (!state.pending.length || state.lastError) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.drain(undefined, true).then(() => {
-        if (this.read().pending.length) this.schedule();
-      }).catch(error => {
+      const task = this.drain(undefined, true);
+      this.background = task;
+      void task.then(() => {
+        this.background = undefined;
+        this.schedule();
+      }, error => {
+        this.background = undefined;
         this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
-        this.schedule(60_000);
       });
     }, delay);
     this.timer.unref();
@@ -146,14 +154,17 @@ export class ManagedMemory {
     const previous = workLocks.get(this.file) || Promise.resolve();
     const task = previous.catch(() => {}).then(async () => {
       while (!this.closed) {
-        const job = this.read().pending.find(item => !sessionId || item.sessionId === sessionId);
+        const state = this.read();
+        if (once && state.lastError) break;
+        const job = state.pending.find(item => !sessionId || item.sessionId === sessionId);
         if (!job) break;
         try {
-          const provider = this.options.provider(job.sessionId);
+          const provider = this.options.provider(job.sessionId, 'extract');
           if (!provider) throw new Error('No configured model is available for memory extraction.');
           const facts = this.store.list(true);
-          const payload = { sources: job.sources, existing: facts.map(fact => ({ id: fact.id, key: fact.key, content: fact.content,
-            revision: fact.revision, status: fact.status, updatedAt: Math.max(...fact.sources.map(source => source.createdAt), 0) })) };
+          const payload = [{ existing: facts.map(fact => ({ id: fact.id, key: fact.key, content: fact.content,
+            revision: fact.revision, status: fact.status, updatedAt: Math.max(...fact.sources.map(source => source.createdAt), 0) })) },
+          { sources: job.sources }];
           const result = parseObject(await this.complete(provider, EXTRACT, payload, job.sessionId, this.controller.signal));
           if (!Array.isArray(result.facts)) throw new Error('Memory extraction is missing its facts array.');
           const inputs = result.facts.map(value => this.validateFact(value, job, facts));
@@ -161,7 +172,9 @@ export class ManagedMemory {
           const current = this.read();
           current.pending = current.pending.filter(item => item.id !== job.id);
           current.seen = [...new Set([...current.seen, ...job.sources.map(source => `${source.sessionId}:${source.messageId}`)])];
-          delete current.lastError;
+          const failed = current.pending.find(item => item.error);
+          if (failed) current.lastError = failed.error;
+          else delete current.lastError;
           current.lastExtraction = { at: Date.now(), sessionId: job.sessionId, facts: committed.length, model: provider.model };
           this.work.saveSync(current);
           if (once) break;
@@ -216,12 +229,12 @@ export class ManagedMemory {
     let error: string | undefined;
     let mode: 'hybrid' | 'lexical' = 'hybrid';
     try {
-      const provider = this.options.provider(sessionId);
+      const provider = this.options.provider(sessionId, 'recall');
       if (!provider) throw new Error('No configured model is available for semantic recall.');
-      const result = parseObject(await this.complete(provider, RECALL, {
-        query, lexical: lexical.map(hit => ({ id: hit.fact.id, score: hit.score })),
-        facts: facts.map(fact => ({ id: fact.id, key: fact.key, content: fact.content, aliases: fact.aliases })),
-      }, sessionId, signal));
+      const result = parseObject(await this.complete(provider, RECALL, [
+        { facts: facts.map(fact => ({ id: fact.id, key: fact.key, content: fact.content, aliases: fact.aliases })) },
+        { query, lexical: lexical.map(hit => ({ id: hit.fact.id, score: hit.score })) },
+      ], sessionId, signal));
       if (!Array.isArray(result.ids) || result.ids.some(id => typeof id !== 'string' || !facts.some(fact => fact.id === id))) throw new Error('Semantic recall returned invalid fact IDs.');
       const ids = new Set(result.ids as string[]);
       selected = facts.filter(fact => ids.has(fact.id));
@@ -249,15 +262,19 @@ export class ManagedMemory {
   status() {
     const state = this.read();
     return { version: state.version, facts: this.store.list().length, pending: state.pending.length,
+      automaticPaused: !!state.lastError,
       jobs: state.pending.map(({ id, sessionId, attempts, error }) => ({ id, sessionId, attempts, error })),
       lastError: state.lastError, lastExtraction: state.lastExtraction, lastRecall: state.lastRecall };
   }
 
-  private async complete(provider: LLMProvider, system: string, payload: unknown, sessionId: string, signal?: AbortSignal): Promise<string> {
-    const combined = signal ? AbortSignal.any([signal, this.controller.signal, AbortSignal.timeout(120_000)])
-      : AbortSignal.any([this.controller.signal, AbortSignal.timeout(120_000)]);
+  private async complete(provider: LLMProvider, system: string, payload: Record<string, unknown>[], sessionId: string, signal?: AbortSignal): Promise<string> {
+    const operation: MemoryOperation = system === EXTRACT ? 'extract' : 'recall';
+    const deadline = AbortSignal.timeout(10 * 60_000);
+    const combined = AbortSignal.any([this.controller.signal, deadline, ...(signal ? [signal] : [])]);
     combined.throwIfAborted();
-    const stream = provider.streamMessage([{ role: 'user', parts: [{ type: 'text', text: JSON.stringify(payload) }] }], system, [], provider.defaultMaxTokens, combined);
+    // Keep the reusable catalog in its own message before the changing query.
+    const messages: AgentMessage[] = payload.map(value => ({ role: 'user', parts: [{ type: 'text', text: JSON.stringify(value) }] }));
+    const stream = provider.streamMessage(messages, system, [], provider.defaultMaxTokens, combined);
     let rejectAbort: () => void = () => {};
     const aborted = new Promise<never>((_, reject) => {
       rejectAbort = () => reject(combined.reason || new Error('Memory model request cancelled.'));
@@ -272,7 +289,7 @@ export class ManagedMemory {
         const event = next.value;
         combined.throwIfAborted();
         if (event.type === 'textDelta') text += event.text;
-        if (event.type === 'usage') this.options.onUsage?.(sessionId, event.usage);
+        if (event.type === 'usage') this.options.onUsage?.(sessionId, event.usage, operation);
         if (event.type === 'toolCallComplete') throw new Error('Memory model attempted a tool call.');
         if (event.type === 'done') {
           if (event.stopReason !== 'endTurn') throw new Error('Memory model did not finish its JSON response.');
