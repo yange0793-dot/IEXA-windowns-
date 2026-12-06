@@ -48,11 +48,32 @@ async function fetchWithRetry(input, init, attempts = exports.STREAM_RETRY_DELAY
     const inheritedHeaders = init.headers === undefined && typeof Request !== 'undefined' && input instanceof Request ? input.headers : init.headers;
     const { userAgent, ...fetchInit } = init;
     const requestInit = { ...fetchInit, headers: (0, RequestHeaders_1.modelRequestHeaders)(inheritedHeaders, userAgent) };
+    let relayRequest;
+    const relayURL = process.env.IEXA_MIXROUTER_URL?.trim();
+    if (relayURL) {
+        const relay = new URL(relayURL);
+        if (relay.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(relay.hostname)
+            || relay.username || relay.password || relay.search || relay.hash
+            || !['', '/'].includes(relay.pathname)) {
+            throw new Error('IEXA_MIXROUTER_URL must be a loopback HTTP origin');
+        }
+        const inputURL = input instanceof Request ? input.url : String(input);
+        const method = init.method || (input instanceof Request ? input.method : 'GET');
+        // Profiles already targeting MixRouter must pass through it only once.
+        if (method.toUpperCase() === 'POST' && new URL(inputURL).origin !== relay.origin) {
+            const original = new Request(input, requestInit);
+            relayRequest = new Request(new URL('/v1/passthrough', relay), original);
+            relayRequest.headers.delete('host');
+            relayRequest.headers.delete('content-length');
+            relayRequest.headers.set('x-mixrouter-upstream', original.url);
+            relayRequest.headers.set('x-mixrouter-client', 'iexa');
+        }
+    }
     let lastError;
     for (let attempt = 0; attempt < attempts; attempt++) {
         throwIfAborted(signal);
         try {
-            const response = await fetch(input, requestInit);
+            const response = relayRequest ? await fetch(relayRequest.clone()) : await fetch(input, requestInit);
             if (signal?.aborted) {
                 void response.body?.cancel().catch(() => { });
                 throwIfAborted(signal);
