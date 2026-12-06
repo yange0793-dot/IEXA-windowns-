@@ -763,6 +763,14 @@ function startBackendServer() {
       startServer(PORT, false, LOOPBACK_HOST).then(async (srv) => {
         const credentials = getServerCredentials(srv);
         await session.defaultSession.cookies.set({ url: `http://${LOOPBACK_HOST}:${PORT}`, name: credentials.cookieName, value: credentials.token, path: '/', httpOnly: true, sameSite: 'strict' });
+        try {
+          require('./resources/local-agent-endpoint.cjs').publishAgentEndpoint({
+            app, workspaceDir: path.dirname(workspaceFile('.iexa-agent-endpoint.json')),
+            baseUrl: `http://${LOOPBACK_HOST}:${PORT}`, token: credentials.token,
+          });
+        } catch {
+          console.warn('[IEXA] Local Agent endpoint discovery unavailable');
+        }
         server = srv;
         console.log('[IEXA] Backend server ready on port', PORT);
         resolve();
