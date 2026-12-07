@@ -63,7 +63,8 @@ function relativePathWithin(absolutePath, rootPath) {
 }
 
 function htmlPreviewEncodedPath(filePath) {
-  return String(filePath || '').replace(/\\/g, '/').split('/')
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  return (normalized.startsWith('/') ? '%2F' : '') + normalized.split('/')
     .filter((segment) => segment.length > 0)
     .map((segment) => encodeURIComponent(segment))
     .join('/');
@@ -547,8 +548,11 @@ function initHtmlPreview() {
   });
   document.getElementById('htmlPreviewOpenExternal')?.addEventListener('click', async () => {
     if (!htmlPreviewTarget) return;
-    if (htmlPreviewTarget.absolutePath && window.iexaDesktop?.openPath) {
-      await window.iexaDesktop.openPath(htmlPreviewTarget.absolutePath);
+    if (window.iexaDesktop?.openExternal) {
+      try {
+        const result = await window.iexaDesktop.openExternal(new URL(htmlPreviewTarget.url, window.location.href).href);
+        if (!result?.ok) throw new Error(result?.error || 'Ego Lite 打开失败');
+      } catch (error) { window.alert(error.message || 'Ego Lite 打开失败'); }
       return;
     }
     window.open(htmlPreviewTarget.url, '_blank', 'noopener,noreferrer');

@@ -62,7 +62,7 @@ export function compactToolResultForContext(output: string, toolName?: string, r
     ? `${text}\n\n[Stored output: job_output job_id=${JSON.stringify(recoveryId)}. Copy this ID exactly; protocol IDs may differ.]` : text;
   // job_output already applies the requested page. Re-compacting that page
   // loses the middle of the very text the model asked to recover.
-  if (toolName === 'job_output') return output;
+  if (toolName === 'job_output' || toolName === 'browser_control') return output;
   if (toolName === 'desktop_control') {
     // Desktop selectors and observation tokens are capabilities, not generic log
     // lines. Do not cut arbitrary head/middle/tail fragments through them.

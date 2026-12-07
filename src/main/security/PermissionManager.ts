@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync } from 'fs';
 import * as path from 'path';
 import { IexaError, redactSecretValues } from '../errors/IexaError';
 import { ToolDefinition, ToolRisk } from '../runtime/ToolRegistry';
+import { egoBrowserReadOnly } from '../tools/EgoBrowser';
 
 export interface PermissionRequest { sessionId: string; tool: ToolDefinition; args: Record<string, unknown>; signal?: AbortSignal; toolCallId?: string; runId?: string; onAwaitingApproval?: () => void; }
 export type PermissionDecision = 'allow_once' | 'allow_session' | 'allow' | 'deny';
@@ -114,6 +115,7 @@ export class PermissionManager {
         && READ_ONLY_DESKTOP_ACTIONS.has(String(request.args.action || 'observe'));
       const readOnlySettings = name === 'app_settings' && request.args.action === 'get';
       const readOnlyState = (name === 'goal' && request.args.action === 'get')
+        || (name === 'browser_control' && egoBrowserReadOnly(request.args.action))
         || (name === 'shell_session' && ['list', 'read'].includes(String(request.args.action)));
       if (!PLAN_READ_ONLY_TOOLS.has(name) && !readOnlyDesktop && !readOnlySettings && !readOnlyState) {
         this.audit(request, 'deny');

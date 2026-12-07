@@ -6,6 +6,7 @@
 const { app, BrowserWindow, WebContentsView, shell, dialog, Tray, Menu, nativeImage, nativeTheme, ipcMain, screen, session, crashReporter, desktopCapturer } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { UpdateService } = require('./dist/main/update/UpdateService');
+const { EgoBrowser } = require('./dist/main/tools/EgoBrowser');
 const path = require('path');
 const { spawn } = require('child_process');
 const http = require('http');
@@ -76,6 +77,20 @@ let desktopLiveStateSaveTimer = null;
 
 function workspaceFile(name) {
   return path.join(process.env.IEXA_WORKSPACE || path.join(__dirname, 'workspace'), name);
+}
+
+async function openEgoLink(rawUrl) {
+  const browser = new EgoBrowser(path.dirname(workspaceFile('.iexa-settings.json')));
+  const url = new URL(rawUrl);
+  const localPreview = url.origin === `http://${LOOPBACK_HOST}:${PORT}` && url.pathname.startsWith('/api/fs/preview/');
+  const bootstrap = localPreview ? { origin: url.origin, token: require('./dist/main/server').getServerCredentials(server).loginCode } : undefined;
+  const result = await browser.execute({ action: 'navigate', url: rawUrl, new_page: true, handoff: true, bootstrap });
+  if (!result.success) throw new Error(result.output);
+  return { ok: true, ...JSON.parse(result.output) };
+}
+
+function openEgoLinkWithNotice(url) {
+  void openEgoLink(url).catch(error => dialog.showErrorBox('Ego Lite', error.message || '打开失败'));
 }
 
 function readJsonFile(filePath, fallback = {}) {
@@ -168,6 +183,7 @@ function secureNavigation(win, trustedPage) {
   win.webContents.on('will-navigate', (event, target) => {
     try { const url = new URL(target); if (url.origin === `http://${LOOPBACK_HOST}:${PORT}` && trustedPage.includes(url.pathname)) return; } catch {}
     event.preventDefault();
+    try { if (['http:', 'https:'].includes(new URL(target).protocol)) openEgoLinkWithNotice(target); } catch {}
   });
 }
 
@@ -641,7 +657,7 @@ ipcMain.handle('iexa:pick-skill-file', async () => {
   return readSkillFromPath(result.filePaths[0]);
 });
 
-// Open a link from the transcript in the system browser. Only web and mail
+// Open web links in Ego Lite. Only web and mail
 // schemes are allowed: a model can emit any href, and handing `file:` or
 // `javascript:` to the shell would escape the page's sandbox.
 ipcMain.handle('iexa:open-external', async (_evt, rawUrl) => {
@@ -655,8 +671,8 @@ ipcMain.handle('iexa:open-external', async (_evt, rawUrl) => {
   }
   if (parsed.username || parsed.password) return { ok: false, error: '链接无效' };
   try {
-    await shell.openExternal(parsed.href);
-    return { ok: true };
+    if (parsed.protocol === 'mailto:') { await shell.openExternal(parsed.href); return { ok: true }; }
+    return await openEgoLink(parsed.href);
   } catch (e) {
     return { ok: false, error: e.message || '打开失败' };
   }
@@ -911,7 +927,7 @@ function createWindow() {
     mainWindow = null;
   });
 
-  // Open external links in system browser
+  // Open external web links in Ego Lite.
   secureNavigation(mainWindow, ['/', '/index.html']);
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
@@ -919,7 +935,7 @@ function createWindow() {
       if (parsed.origin === `http://${LOOPBACK_HOST}:${PORT}` && (parsed.pathname.startsWith('/api/fs/preview/') || parsed.pathname === '/api/fs/raw')) {
         return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, preload: undefined } } };
       }
-      if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) void shell.openExternal(parsed.href);
+      if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) openEgoLinkWithNotice(parsed.href);
     } catch {}
     return { action: 'deny' };
   });

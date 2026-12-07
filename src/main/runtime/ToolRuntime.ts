@@ -24,6 +24,7 @@ import { BotStore } from '../bots/BotStore';
 import { TaskScheduler } from '../tasks/Scheduler';
 import { BotTools, ScheduledTaskTools } from '../tools/WorkspaceTools';
 import { TinyFishClient } from '../tools/TinyFishClient';
+import { EgoBrowser, egoBrowserReadOnly } from '../tools/EgoBrowser';
 
 export interface JobSummary {
   id: string; toolId?: string; toolName?: string; title: string; status: string;
@@ -58,6 +59,7 @@ export class ToolRuntime {
   private readonly webSearch = new WebSearch(undefined, this.tinyfish);
   private readonly search = new SearchTools();
   private readonly desktop: DesktopAgent;
+  private readonly ego: EgoBrowser;
   private readonly loopDetector = new LoopDetector();
   private readonly commandPolicy = new CommandPolicy();
   private readonly artifacts: ArtifactStore;
@@ -74,6 +76,7 @@ export class ToolRuntime {
     this.permissions = new PermissionManager(config.auditDir || path.join(config.workspaceDir, '.iexa-audit'), config.permissionResolver, config.permissionMode || 'risk');
     this.budget = config.budget || new BudgetManager();
     this.shell = new ShellExecutor(config.workspaceDir);
+    this.ego = new EgoBrowser(config.workspaceDir);
     this.memory = new MemoryTools(config.memoryDir);
     this.desktop = new DesktopAgent(desktopApplicationRoot(), config.desktopCaptureFrames === true, path.join(config.auditDir || path.join(config.workspaceDir, '.iexa-audit'), 'desktop'));
     this.artifacts = new ArtifactStore(path.join(config.workspaceDir, '.iexa-artifacts'));
@@ -157,6 +160,7 @@ export class ToolRuntime {
             : { ...tool, risk: this.commandPolicy.classify(String(args.command || '')) as ToolDefinition['risk'], requiresApproval: true }
         : name === 'desktop_control' && !['list_windows','observe','frame','session_state','find_element','read_focused','wait','wait_change'].includes(String(args.action || 'observe'))
           ? { ...tool, requiresApproval: true }
+          : name === 'browser_control' ? { ...tool, requiresApproval: !egoBrowserReadOnly(args.action) }
           : tool;
       const permissions = name === 'shell_execute'
         ? new PermissionManager(this.config.auditDir || path.join(this.config.workspaceDir, '.iexa-audit'), this.config.permissionResolver, this.permissionMode)
@@ -240,6 +244,7 @@ export class ToolRuntime {
     const surface = { shellSession: !!this.config.shellSessions, jobs: !!this.config.jobBridge, goal: !!this.config.goalStore, bots: !!this.config.bots, scheduledTasks: !!this.config.scheduledTasks };
     for (const definition of makeAgentTools(this.config.memoryEnabled !== false, surface)) {
       add(definition, async (args, context) => {
+        if (definition.name === 'browser_control') return this.ego.execute({ ...args, read_only: this.permissionMode === 'plan' }, context.signal, context.sessionId);
         if (definition.name === 'desktop_control') return this.desktop.execute(args, context.signal, {
           owner: context.sessionId, operationId: `${this.lifecycle.runId}:${context.toolCallId}`,
           onEvent: desktop => { if (!context.signal.aborted) { try { context.onToolState?.(this.lifecycle.progress(context.sessionId, context.toolCallId, desktop)); } catch {} } },
@@ -281,7 +286,7 @@ export class ToolRuntime {
         if (definition.name === 'file_write') { const result = await this.files.writeFile(resolved.path, String(args.content || ''), this.config.workspaceDir, { append: args.append === true, createDirs: args.create_dirs === true }, context.signal); if (result.success) onSkillWrite?.(resolved.path); return result; }
         if (definition.name === 'file_edit') { const result = await this.files.editFile(resolved.path, String(args.old_string || ''), String(args.new_string || ''), this.config.workspaceDir, args.replace_all === true, context.signal); if (result.success) onSkillWrite?.(resolved.path); return result; }
         return buildMediaDisplayResult(resolved.path, this.config.workspaceDir, this.pathPolicy());
-      }, { risk: definition.name === 'desktop_control' ? 'medium' : risk[definition.name], parallelSafe: definition.name === 'project_instructions' || definition.name === 'file_stat' || definition.name === 'file_read' || definition.name === 'memory_get' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'job_list' || definition.name === 'job_output', cancellable: definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'shell_execute' || definition.name === 'shell_session' || definition.name === 'desktop_control' || definition.name === 'ask_user' || definition.name === 'grep' || definition.name === 'glob', requiresApproval: definition.name === 'desktop_control' ? false : risk[definition.name] === 'high' });
+      }, { risk: definition.name === 'desktop_control' ? 'medium' : risk[definition.name], parallelSafe: definition.name === 'project_instructions' || definition.name === 'file_stat' || definition.name === 'file_read' || definition.name === 'memory_get' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'job_list' || definition.name === 'job_output', cancellable: definition.name === 'browser_control' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'shell_execute' || definition.name === 'shell_session' || definition.name === 'desktop_control' || definition.name === 'ask_user' || definition.name === 'grep' || definition.name === 'glob', requiresApproval: definition.name === 'desktop_control' ? false : risk[definition.name] === 'high' });
     }
   }
 

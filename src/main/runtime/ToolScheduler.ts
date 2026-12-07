@@ -27,7 +27,7 @@ export class ToolScheduler {
       // These built-ins own real writes/processes and cooperative cleanup.
       // A submitted rename or process termination must settle before the turn
       // can announce cancellation and let a new turn mutate the same state.
-      const awaitCleanup = ['file_write', 'file_edit', 'shell_execute', 'shell_session'].includes(tool.name);
+      const awaitCleanup = ['file_write', 'file_edit', 'shell_execute', 'shell_session', 'browser_control'].includes(tool.name);
       result = await (awaitCleanup ? execution : awaitOrAbort(execution, controller.signal, 150));
     } catch (error) {
       result = { output: (error as Error)?.message || 'Tool execution failed.', success: false };

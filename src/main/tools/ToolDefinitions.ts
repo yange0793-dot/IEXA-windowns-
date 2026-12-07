@@ -15,6 +15,26 @@ export interface ToolSurfaceOptions { shellSession?: boolean; jobs?: boolean; go
 export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfaceOptions = {}): AgentToolDefinition[] {
   const tools: AgentToolDefinition[] = [
     {
+      name: 'browser_control',
+      description: 'Default browser interface: operate Ego Lite through its official TaskSpace/Page API, using the logged-in browser. No CDP endpoint is needed. One conversation keeps its own space across calls. Start with navigate or pages; use current snapshot refs or semantic selectors for click/fill/press/select_option. Reuse the returned page label, inspect the result before repeating input, and finish with keep=[] to close only this task\'s Agent-created pages. Keep result pages only when the user needs them. Failure is reported without changing browsers. Use desktop_control only for an explicitly requested custom CDP endpoint.',
+      parameters: {
+        tool_title: { type: 'string', description: 'Concise browser action summary.' },
+        action: { type: 'string', enumValues: ['pages', 'navigate', 'snapshot', 'click', 'fill', 'press', 'select_option', 'evaluate', 'screenshot', 'close', 'finish'], description: 'Ego Lite Page operation.' },
+        page: { type: 'string', description: 'Page label returned by Ego Lite, e.g. p1. Required for close; otherwise defaults to the first page.' },
+        url: { type: 'string', description: 'Complete HTTP/HTTPS URL for navigate. Credentials and other schemes are rejected.' },
+        new_page: { type: 'boolean', description: 'navigate: create another page instead of reusing this task\'s current page.' },
+        selector: { type: 'string', description: 'Current snapshot ref such as @21 or semantic/CSS selector.' },
+        text: { type: 'string', description: 'Text for fill.' },
+        key: { type: 'string', description: 'Key or chord for press, e.g. Enter or ControlOrMeta+A.' },
+        value: { type: 'string', description: 'Exact option value or visible label for select_option.' },
+        expression: { type: 'string', description: 'JavaScript expression evaluated inside the selected web page, for extraction or complex page work.' },
+        full_page: { type: 'boolean', description: 'Return the full-page semantic snapshot instead of only the viewport.' },
+        keep: { type: 'array', items: { type: 'string', description: 'Page label to keep.' }, description: 'finish: pages to leave for the user; default [] closes Agent-created temporary pages.' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'page', 'url', 'new_page', 'selector', 'text', 'key', 'value', 'expression', 'full_page', 'keep'],
+    },
+    {
       name: 'project_instructions',
       description: 'Read scoped AGENTS.md project guidance before editing files or running directory-specific commands. Returns source paths, scope, SHA256 and full bounded content. Re-read after switching directories, session recovery or context compaction. This does not grant permissions.',
       parameters: {
@@ -343,7 +363,7 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
     {
       name: 'browser_fetch',
       description:
-        'Fetch content from a complete URL. Returns the page content as text (HTML converted to readable text). Use this to retrieve web pages, API responses, or download files. Never invent or truncate an article URL; if a request returns HTTP 404, verify the exact URL and search again for the complete resource ID.',
+        'Fetch content from a complete URL as text over HTTP. For the logged-in browser, navigation or page interaction, use browser_control (Ego Lite). Never invent or truncate an article URL; if a request returns HTTP 404, verify the exact URL and search again for the complete resource ID.',
       parameters: {
         tool_title: {
           type: 'string',
@@ -429,7 +449,7 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
   tools.push(...sessionToolDefinitions(surface));
   if (process.platform !== 'win32') {
     const desktop = tools.find(tool => tool.name === 'desktop_control')!;
-    desktop.description = 'Operate an explicitly supplied loopback Chromium DevTools page. Set backend=chromium-cdp and cdpEndpoint, start with list_windows, then observe and use fresh semantic targets for input. Re-observe after navigation and verify the result before repeating an action. Native Windows UI Automation and isolated desktops are unavailable on this platform.';
+    desktop.description = 'For normal browser work use browser_control, which defaults to Ego Lite without endpoint setup. This compatibility tool operates an explicitly supplied loopback Chromium DevTools page: set backend=chromium-cdp and cdpEndpoint, start with list_windows, then observe and use fresh semantic targets for input. Native Windows UI Automation and isolated desktops are unavailable on this platform.';
     desktop.parameters.backend.enumValues = ['chromium-cdp'];
     desktop.parameters.backend.description = 'Select the backend explicitly requested for this task. This platform supports chromium-cdp with an explicit loopback cdpEndpoint.';
     const shell = tools.find(tool => tool.name === 'shell_execute')!;

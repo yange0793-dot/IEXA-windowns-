@@ -22,6 +22,7 @@ export class LoopDetector {
       'web_search', 'browser_fetch', 'job_list', 'job_output', 'bot_list', 'schedule_list'].includes(name)
       || (name === 'goal' && args.action === 'get')
       || (name === 'shell_session' && ['read', 'list'].includes(String(args.action)))
+      || (name === 'browser_control' && ['pages', 'snapshot', 'screenshot'].includes(String(args.action)))
       || (name === 'desktop_control' && ['list_windows', 'observe', 'frame', 'session_state', 'find_element', 'read_focused', 'wait', 'wait_change'].includes(String(args.action || 'observe')));
   }
   record(name: string, args: Record<string, unknown>, result?: Pick<ToolExecutionResult, 'success' | 'output'>): void {

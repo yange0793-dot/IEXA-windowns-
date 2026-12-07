@@ -74,7 +74,7 @@ document.addEventListener('change', (event) => {
 
 // Transcript anchors are plain links: the sanitizer strips `target`, and the
 // Electron navigation guard refuses to leave the app. Route the click to the
-// system browser instead of letting it die silently.
+// Ego Lite through the native browser bridge.
 document.addEventListener('click', (event) => {
   const anchor = event.target.closest?.('.message-content a[href]');
   if (!anchor) return;
@@ -83,7 +83,9 @@ document.addEventListener('click', (event) => {
   event.preventDefault();
   const bridge = window.iexaDesktop;
   if (bridge && typeof bridge.openExternal === 'function') {
-    Promise.resolve(bridge.openExternal(href)).catch(() => {});
+    Promise.resolve(bridge.openExternal(href)).then(result => {
+      if (!result?.ok) throw new Error(result?.error || 'Ego Lite 打开失败');
+    }).catch(error => window.alert(error.message || 'Ego Lite 打开失败'));
     return;
   }
   window.open(href, '_blank', 'noopener');
