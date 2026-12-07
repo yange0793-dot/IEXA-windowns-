@@ -4,6 +4,8 @@ import { JsonStore } from '../persistence/JsonStore';
 import { validatePluginCard } from './PluginPresentation';
 import { createChildEnvironment } from '../security/ChildEnvironment';
 import { spawn } from 'child_process';
+import { Readable } from 'stream';
+import { terminateProcessTree } from '../tools/shell/ProcessManager';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -198,7 +200,7 @@ export class PluginManager {
   }
 
   bindings(): PluginAgentBinding[] {
-    return this.list().filter((plugin) => plugin.enabled && !plugin.error).flatMap((plugin) => plugin.tools.map((tool) => ({
+    const bindings = this.list().filter((plugin) => plugin.enabled && !plugin.error).flatMap((plugin) => plugin.tools.map((tool) => ({
       pluginId: plugin.id,
       localName: tool.name,
       definition: {
@@ -209,6 +211,12 @@ export class PluginManager {
         propertyOrdering: tool.propertyOrdering || Object.keys(tool.parameters || {}),
       },
     })));
+    const names = new Set<string>();
+    for (const binding of bindings) {
+      if (names.has(binding.definition.name)) throw new Error(`插件导出工具名冲突：${binding.definition.name}`);
+      names.add(binding.definition.name);
+    }
+    return bindings;
   }
 
   async invoke(id: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolExecutionResult> {
@@ -395,6 +403,7 @@ export class PluginManager {
     const rawTools = Array.isArray(raw.tools) ? raw.tools : [];
     if (rawTools.length > 32) throw new Error('单个插件最多声明 32 个工具。');
     const names = new Set<string>();
+    const exportedNames = new Set<string>();
     const tools = rawTools.map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('插件工具声明必须是对象。');
       const source = item as Record<string, unknown>;
@@ -403,6 +412,9 @@ export class PluginManager {
       if (!/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/.test(toolName)) throw new Error(`插件工具名无效：${toolName || '(empty)'}`);
       if (names.has(toolName)) throw new Error(`插件工具名重复：${toolName}`);
       names.add(toolName);
+      const exportedName = this.agentToolName(id, toolName);
+      if (exportedNames.has(exportedName)) throw new Error(`插件导出工具名冲突：${exportedName}`);
+      exportedNames.add(exportedName);
       if (!toolDescription || toolDescription.length > 500) throw new Error(`插件工具 ${toolName} 缺少有效描述。`);
       const parameters = this.validateParameters(source.parameters, toolName);
       const required = Array.isArray(source.required) ? source.required.map(String) : [];
@@ -454,9 +466,10 @@ export class PluginManager {
   }
 
   private agentToolName(pluginId: string, toolName: string): string {
-    const id = pluginId.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 22);
-    const hash = crypto.createHash('sha256').update(pluginId).digest('hex').slice(0, 6);
-    return `plugin_${id}_${hash}_${toolName}`.slice(0, 64);
+    const hash = crypto.createHash('sha256').update(JSON.stringify([pluginId, toolName])).digest('hex').slice(0, 12);
+    const idLength = Math.min(22, 64 - 'plugin_'.length - hash.length - toolName.length - 2);
+    const id = pluginId.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, idLength);
+    return `plugin_${id}_${hash}_${toolName}`;
   }
 
   private resolveInside(root: string, relative: string, field: string): string {
@@ -489,7 +502,7 @@ export class PluginManager {
   }
 
   private runPlugin(entry: string, payload: unknown, signal?: AbortSignal): Promise<ToolExecutionResult> {
-    if (signal?.aborted) return Promise.resolve({ output: '插件调用已取消。', success: false });
+    if (signal?.aborted) return Promise.resolve({ output: '插件调用已取消。', success: false, cancelled: true });
     let input: string;
     try { input = JSON.stringify(payload); }
     catch { return Promise.resolve({ output: '插件输入序列化失败。', success: false }); }
@@ -497,35 +510,67 @@ export class PluginManager {
     return new Promise((resolve) => {
       const runner = path.join(__dirname, 'PluginRunner.js');
       const child = spawn(process.execPath, [runner, entry], {
-        cwd: path.dirname(entry), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+        cwd: path.dirname(entry), windowsHide: true, detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
         env: { ...createChildEnvironment(), ELECTRON_RUN_AS_NODE: '1', NODE_NO_WARNINGS: '1' },
       });
-      const stdoutDecoder = new StringDecoder('utf8');
+      const resultStream = child.stdio[3] as Readable;
+      const resultDecoder = new StringDecoder('utf8');
+      const stdoutDecoder = new DiagnosticDecoder();
       const stderrDecoder = new DiagnosticDecoder();
-      let stdout = ''; let stdoutBytes = 0; let stderr = ''; let settled = false; let stopped: ToolExecutionResult | undefined;
-      const finish = (result: ToolExecutionResult) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); stdout = ''; stderr = ''; resolve(result); };
-      const stop = (result: ToolExecutionResult) => { if (settled || stopped) return; stopped = result; child.kill(); };
+      let frame = ''; let outputBytes = 0; let stdout = ''; let stderr = ''; let settled = false; let stopped: ToolExecutionResult | undefined;
+      let termination: Promise<void> | undefined;
+      const finish = (result: ToolExecutionResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        frame = ''; stdout = ''; stderr = '';
+        // The runner can close before signal-ignoring descendants have exited.
+        void Promise.resolve(termination).then(() => resolve(result), error => resolve({
+          ...result, success: false, output: `${result.output}\nProcess cleanup failed: ${(error as Error).message}`,
+          metadata: { ...result.metadata, cleanupFailed: true },
+        }));
+      };
+      const stop = (result: ToolExecutionResult) => {
+        if (settled || stopped) return;
+        stopped = result;
+        termination = terminateProcessTree(child, 1000);
+        void termination.catch(() => {});
+      };
       const abort = () => stop({ output: '插件调用已取消。', success: false, cancelled: true });
       const timer = setTimeout(() => { stop({ output: '插件调用超过 30 秒，已终止。', success: false, timedOut: true }); }, 30_000);
-      child.stdout.on('data', (chunk: Buffer) => { if (settled || stopped) return; if (stdoutBytes + chunk.length > MAX_RESULT_BYTES) { stop({ output: '插件输出超过 8 MB 限制。', success: false }); } else { stdoutBytes += chunk.length; stdout += stdoutDecoder.write(chunk); } });
-      child.stderr.on('data', (chunk: Buffer) => { if (settled || stopped) return; stderr = (stderr + stderrDecoder.write(chunk)).slice(-16_000); });
+      const accept = (chunk: Buffer): boolean => {
+        if (settled || stopped) return false;
+        outputBytes += chunk.length;
+        if (outputBytes <= MAX_RESULT_BYTES) return true;
+        stop({ output: '插件输出超过 8 MB 限制。', success: false });
+        return false;
+      };
+      resultStream.on('data', (chunk: Buffer) => { if (accept(chunk)) frame += resultDecoder.write(chunk); });
+      child.stdout!.on('data', (chunk: Buffer) => { if (accept(chunk)) stdout = (stdout + stdoutDecoder.write(chunk)).slice(-16_000); });
+      child.stderr!.on('data', (chunk: Buffer) => { if (accept(chunk)) stderr = (stderr + stderrDecoder.write(chunk)).slice(-16_000); });
+      resultStream.on('error', (error) => stop({ output: `插件结果读取失败：${error.message}`, success: false }));
       child.on('error', (error) => finish({ output: `插件进程启动失败：${error.message}`, success: false }));
       child.on('close', (code) => {
         if (settled) return;
         if (stopped) { finish(stopped); return; }
-        stdout += stdoutDecoder.end();
+        frame += resultDecoder.end();
+        stdout = (stdout + stdoutDecoder.end()).slice(-16_000);
         stderr = (stderr + stderrDecoder.end()).slice(-16_000);
         try {
-          const parsed = JSON.parse(stdout || '{}') as Partial<ToolExecutionResult>;
+          const envelope = JSON.parse(frame);
+          if (envelope?.version !== 1 || !envelope.result || typeof envelope.result !== 'object' || Array.isArray(envelope.result)) throw new Error('Invalid plugin result frame.');
+          const parsed = envelope.result as Partial<ToolExecutionResult>;
           const output = typeof parsed.output === 'string' ? parsed.output : parsed.output == null ? '' : JSON.stringify(parsed.output, null, 2);
-          finish({ ...parsed, output: output || (stderr.trim() || '(no output)'), success: parsed.success !== false && code === 0 });
+          finish({ ...parsed, output: output || (stderr.trim() || stdout.trim() || '(no output)'), success: parsed.success !== false && code === 0, exitCode: code ?? -1 });
         } catch {
           finish({ output: stderr.trim() || stdout.trim() || `插件进程退出：${code ?? -1}`, success: false, exitCode: code ?? -1 });
         }
       });
       if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
-      child.stdin.on('error', (error) => { stop({ output: `插件输入失败：${error.message}`, success: false }); });
-      if (!settled && !stopped) child.stdin.end(input);
+      child.stdin!.on('error', (error) => { stop({ output: `插件输入失败：${error.message}`, success: false }); });
+      if (!settled && !stopped) child.stdin!.end(input);
     });
   }
 

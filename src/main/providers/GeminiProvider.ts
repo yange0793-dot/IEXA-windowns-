@@ -6,7 +6,7 @@ import { ProviderError } from './ProviderError';
 // Uses Google Gemini API with SSE streaming
 // =============================================================================
 
-import { AgentMessage, AgentToolDefinition, AgentStreamEvent, AgentStopReason, LLMUsage, ProviderConfig, toolParamSchema } from './types';
+import { AgentMessage, AgentToolDefinition, AgentStreamEvent, AgentStopReason, ProviderConfig, toolParamSchema } from './types';
 import { fetchWithRetry, readSSEFrames } from './stream-utils';
 
 export class GeminiProvider {
@@ -14,6 +14,7 @@ export class GeminiProvider {
   readonly model: string;
   private apiKey: string;
   private userAgent?: string;
+  private baseURL: string;
   private thinkingLevel: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   readonly defaultMaxTokens: number = 64000;
 
@@ -21,6 +22,7 @@ export class GeminiProvider {
     this.model = config.model;
     this.apiKey = config.apiKey;
     this.userAgent = config.userAgent;
+    this.baseURL = config.baseURL || 'https://generativelanguage.googleapis.com/v1beta';
     this.thinkingLevel = config.thinkingLevel || 'medium';
   }
 
@@ -70,7 +72,12 @@ export class GeminiProvider {
       body.tools = [{ functionDeclarations: geminiTools }];
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:streamGenerateContent?alt=sse&key=${this.apiKey}`;
+    const url = new URL(this.baseURL);
+    const basePath = url.pathname.replace(/\/+$/, '');
+    const apiPath = /\/v1(?:beta|alpha)?$/i.test(basePath) ? basePath : `${basePath}/v1beta`;
+    url.pathname = `${apiPath}/models/${this.model.replace(/^models\//, '')}:streamGenerateContent`;
+    url.searchParams.set('alt', 'sse');
+    url.searchParams.set('key', this.apiKey);
 
     const response = await fetchWithRetry(url, {
       method: 'POST',
@@ -89,23 +96,49 @@ export class GeminiProvider {
     if (!reader) throw new Error('No response body');
 
     let startedText = false;
-    let currentToolName = '';
-    let currentToolArgs = '';
     let inputTokens = 0;
-    let outputTokens = 0;
-    const emittedFunctionCalls = new Set<string>();
+    let candidateTokens = 0;
+    let thoughtTokens = 0;
+    let cacheReadTokens = 0;
+    let sawUsage = false;
+    let pendingStopReason: AgentStopReason | undefined;
+    let blockedReason = '';
+    let blockedMessage = '';
+    const rawParts: Record<string, unknown>[] = [];
+    const emittedFunctionCalls = new Map<string, Record<string, unknown>>();
+    const tokenCount = (value: unknown): number => {
+      const count = Number(value);
+      return Number.isFinite(count) && count > 0 ? count : 0;
+    };
 
     try {
       for await (const frame of readSSEFrames(reader, signal)) {
           const data = frame.data;
           if (data === '[DONE]') {
-            yield { type: 'done', stopReason: 'endTurn' as AgentStopReason };
-            return;
+            pendingStopReason ??= emittedFunctionCalls.size ? 'toolUse' : 'endTurn';
+            break;
           }
 
           try {
             const event = JSON.parse(data);
             ProviderError.throwIfErrorFrame(event, frame.event);
+
+            // Usage is a cumulative snapshot and may be sent without candidates,
+            // including a separate tail frame after the finish reason.
+            const usage = event.usageMetadata;
+            if (usage) {
+              sawUsage = true;
+              if (usage.promptTokenCount !== undefined) inputTokens = tokenCount(usage.promptTokenCount);
+              if (usage.candidatesTokenCount !== undefined) candidateTokens = tokenCount(usage.candidatesTokenCount);
+              if (usage.thoughtsTokenCount !== undefined) thoughtTokens = tokenCount(usage.thoughtsTokenCount);
+              if (usage.cachedContentTokenCount !== undefined) cacheReadTokens = tokenCount(usage.cachedContentTokenCount);
+            }
+            const feedback = event.promptFeedback;
+            if (feedback?.blockReason && feedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+              pendingStopReason = 'refusal';
+              blockedReason = String(feedback.blockReason);
+              blockedMessage = String(feedback.blockReasonMessage || '');
+            }
             if (!event.candidates?.[0]) continue;
 
             const candidate = event.candidates[0];
@@ -113,24 +146,17 @@ export class GeminiProvider {
 
             if (content?.parts) {
               for (const part of content.parts) {
-                if (part.text) {
-                  if (!startedText) {
-                    startedText = true;
-                    yield { type: 'contentBlockStart', block: { type: 'text' } };
-                  }
-                  yield { type: 'textDelta', text: part.text };
-                } else if (part.functionCall) {
-                  currentToolName = part.functionCall.name;
-                  currentToolArgs = JSON.stringify(part.functionCall.args || {});
-                  const signature = `${currentToolName}:${currentToolArgs}`;
-                  // Some Gemini-compatible SSE relays repeat the complete
-                  // functionCall in multiple candidate chunks. Treat the
-                  // same name+arguments pair as one call, otherwise the tool
-                  // executes twice with different synthetic IDs.
-                  if (emittedFunctionCalls.has(signature)) continue;
-                  emittedFunctionCalls.add(signature);
-                  const toolId = 'gemini_tool_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-                  // Live step first (iOS-style), then complete
+                if (part.functionCall) {
+                  const currentToolName = part.functionCall.name;
+                  const currentToolArgs = JSON.stringify(part.functionCall.args || {});
+                  const callKey = part.functionCall.id ? `id:${part.functionCall.id}` : `${currentToolName}:${currentToolArgs}`;
+                  const previous = emittedFunctionCalls.get(callKey);
+                  // Retain a signature supplied by a repeated relay frame,
+                  // while keeping one execution and one replay part per call.
+                  if (previous) { Object.assign(previous, part); continue; }
+                  emittedFunctionCalls.set(callKey, part);
+                  rawParts.push(part);
+                  const toolId = part.functionCall.id || ('gemini_tool_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8));
                   yield {
                     type: 'contentBlockStart',
                     block: { type: 'toolUse', id: toolId, name: currentToolName },
@@ -147,39 +173,51 @@ export class GeminiProvider {
                     name: currentToolName,
                     args: part.functionCall.args || {},
                   };
+                  continue;
+                }
+                rawParts.push(part);
+                if (part.thought === true) {
+                  if (part.text && this.thinkingLevel !== 'off') yield { type: 'thinkingDelta', text: part.text };
+                } else if (part.text) {
+                  if (!startedText) {
+                    startedText = true;
+                    yield { type: 'contentBlockStart', block: { type: 'text' } };
+                  }
+                  yield { type: 'textDelta', text: part.text };
                 }
               }
             }
 
             // Finish reason
             if (candidate.finishReason) {
-              let agentStopReason: AgentStopReason = 'endTurn';
-              if (candidate.finishReason === 'STOP') agentStopReason = 'endTurn';
-              else if (candidate.finishReason === 'MAX_TOKENS') agentStopReason = 'maxTokens';
-
-              // Gemini's promptTokenCount already includes cachedContentTokenCount,
-              // the same shape the OpenAI path and Anthropic normalisation use:
-              // inputTokens is the whole prompt, the cached span sits inside it.
-              if (event.usageMetadata) {
-                const reported = Number(event.usageMetadata.promptTokenCount || 0);
-                const cached = Number(event.usageMetadata.cachedContentTokenCount || 0);
-                const cacheRead = Number.isFinite(cached) && cached > 0 ? Math.min(cached, reported) : 0;
-                inputTokens = reported;
-                outputTokens = event.usageMetadata.candidatesTokenCount || 0;
-                yield { type: 'usage', usage: cacheRead > 0
-                  ? { inputTokens, outputTokens, cacheReadInputTokens: cacheRead }
-                  : { inputTokens, outputTokens } };
+              if (['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT'].includes(candidate.finishReason)) {
+                pendingStopReason = 'refusal';
+                blockedReason = candidate.finishReason;
+                blockedMessage = String(candidate.finishMessage || '');
+              } else if (pendingStopReason !== 'refusal') {
+                pendingStopReason = candidate.finishReason === 'MAX_TOKENS' ? 'maxTokens'
+                  : emittedFunctionCalls.size ? 'toolUse' : 'endTurn';
               }
-
-              yield { type: 'done', stopReason: agentStopReason };
-              return;
             }
           } catch (e) {
             if (e instanceof SyntaxError) continue;
             throw e;
           }
       }
-      throw new ProviderError('STREAM_TERMINATED', 'Provider stream terminated before completion', true);
+      if (!pendingStopReason) throw new ProviderError('STREAM_TERMINATED', 'Provider stream terminated before completion', true);
+      for (const part of rawParts) yield { type: 'geminiPart', part };
+      if (pendingStopReason === 'refusal' && !startedText) {
+        yield { type: 'contentBlockStart', block: { type: 'text' } };
+        yield { type: 'textDelta', text: blockedMessage || `Response blocked by Gemini (${blockedReason}).` };
+      }
+      if (sawUsage) {
+        const cacheRead = Math.min(cacheReadTokens, inputTokens);
+        yield { type: 'usage', usage: {
+          inputTokens, outputTokens: candidateTokens + thoughtTokens,
+          ...(cacheRead > 0 ? { cacheReadInputTokens: cacheRead } : {}),
+        } };
+      }
+      yield { type: 'done', stopReason: pendingStopReason };
     } finally {
       reader.releaseLock();
     }
@@ -187,8 +225,17 @@ export class GeminiProvider {
 
   private convertMessages(messages: AgentMessage[]): Record<string, unknown>[] {
     const contents: Record<string, unknown>[] = [];
+    const nativeCallIds = new Set<string>();
+    for (const message of messages) for (const part of message.geminiParts || []) {
+      const call = part.functionCall as { id?: unknown } | undefined;
+      if (typeof call?.id === 'string') nativeCallIds.add(call.id);
+    }
 
     for (const msg of messages) {
+      if (msg.role === 'assistant' && msg.geminiParts?.length) {
+        contents.push({ role: 'model', parts: msg.geminiParts });
+        continue;
+      }
       const parts: Record<string, unknown>[] = [];
 
       for (const part of msg.parts) {
@@ -204,6 +251,7 @@ export class GeminiProvider {
         } else if (part.type === 'toolResult') {
           parts.push({
             functionResponse: {
+              ...(nativeCallIds.has(part.id) ? { id: part.id } : {}),
               name: part.name,
               response: { result: part.content },
             },

@@ -16,9 +16,12 @@
   const MAX_HISTORY = 200;
 
   const state = {
+    documentId: 0,
+    projectRoot: null,
     path: '',
     name: '',
     mtimeMs: 0,
+    revision: null,
     dirty: false,
     saving: false,
     savedText: '',
@@ -29,17 +32,20 @@
     composing: false,
     searchHits: [],
     searchIndex: -1,
-    status: { tone: 'idle', text: IexaI18n.t('doc.ready') },
+    status: { tone: 'idle', text: IexaI18n.t('doc.ready'), key: 'doc.ready' },
   };
 
   let ui = null;
   let autosaveTimer = null;
   let snapshotTimer = null;
   let ready = false;
+  let replacementEpoch = 0;
 
   const base = () => {
     try { return typeof API_BASE === 'string' ? API_BASE : ''; } catch { return ''; }
   };
+
+  const activeProjectRoot = () => typeof projectRoot === 'string' && projectRoot ? projectRoot : null;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -73,17 +79,19 @@
     pathEl.id = 'docPath';
     headMain.append(title, pathEl);
     const headActions = el('div', 'doc-head-actions');
-    const mk = (label, iconName, className) => {
+    const mk = (key, iconName, className) => {
       const button = el('button', 'doc-btn' + (className ? ' ' + className : ''));
       button.type = 'button';
       if (iconName) button.appendChild(icon(iconName));
-      button.appendChild(el('span', null, label));
+      const label = el('span', null, IexaI18n.t(key));
+      label.dataset.i18n = key;
+      button.appendChild(label);
       return button;
     };
-    const btnNew = mk(IexaI18n.t('doc.new'), 'plus');
-    const btnOpen = mk(IexaI18n.t('doc.open'), 'folder');
-    const btnSave = mk(IexaI18n.t('doc.save'), 'check', 'is-primary');
-    const btnSaveAs = mk(IexaI18n.t('doc.saveAs'), 'copy');
+    const btnNew = mk('doc.new', 'plus');
+    const btnOpen = mk('doc.open', 'folder');
+    const btnSave = mk('doc.save', 'check', 'is-primary');
+    const btnSaveAs = mk('doc.saveAs', 'copy');
     btnNew.id = 'docNewBtn';
     btnOpen.id = 'docOpenBtn';
     btnSave.id = 'docSaveBtn';
@@ -95,12 +103,14 @@
     // Toolbar: history, search, layout.
     const toolbar = el('div', 'doc-toolbar');
     const history = el('div', 'doc-toolbar-group');
-    const btnUndo = mk(IexaI18n.t('doc.undo'), 'arrow-left');
-    const btnRedo = mk(IexaI18n.t('doc.redo'), 'arrow-right');
+    const btnUndo = mk('doc.undo', 'arrow-left');
+    const btnRedo = mk('doc.redo', 'arrow-right');
     btnUndo.id = 'docUndoBtn';
     btnRedo.id = 'docRedoBtn';
     btnUndo.title = IexaI18n.t('doc.undoTitle');
     btnRedo.title = IexaI18n.t('doc.redoTitle');
+    btnUndo.dataset.i18nTitle = 'doc.undoTitle';
+    btnRedo.dataset.i18nTitle = 'doc.redoTitle';
     history.append(btnUndo, btnRedo);
 
     const search = el('div', 'doc-toolbar-group doc-search');
@@ -109,22 +119,28 @@
     searchInput.id = 'docSearchInput';
     searchInput.placeholder = IexaI18n.t('doc.searchPlaceholder');
     searchInput.setAttribute('aria-label', IexaI18n.t('doc.searchPlaceholder'));
+    searchInput.dataset.i18nPlaceholder = 'doc.searchPlaceholder';
+    searchInput.dataset.i18nAria = 'doc.searchPlaceholder';
     const searchCount = el('span', 'doc-search-count', '');
     searchCount.id = 'docSearchCount';
     const btnPrev = el('button', 'doc-icon-btn');
     btnPrev.type = 'button';
     btnPrev.title = IexaI18n.t('doc.prev');
     btnPrev.setAttribute('aria-label', IexaI18n.t('doc.prevMatch'));
+    btnPrev.dataset.i18nTitle = 'doc.prev';
+    btnPrev.dataset.i18nAria = 'doc.prevMatch';
     btnPrev.appendChild(icon('arrow-up'));
     const btnNext = el('button', 'doc-icon-btn');
     btnNext.type = 'button';
     btnNext.title = IexaI18n.t('doc.next');
     btnNext.setAttribute('aria-label', IexaI18n.t('doc.nextMatch'));
+    btnNext.dataset.i18nTitle = 'doc.next';
+    btnNext.dataset.i18nAria = 'doc.nextMatch';
     btnNext.appendChild(icon('arrow-down'));
     search.append(searchInput, searchCount, btnPrev, btnNext);
 
     const layout = el('div', 'doc-toolbar-group');
-    const btnPreview = mk(IexaI18n.t('doc.preview'), 'eye');
+    const btnPreview = mk('doc.preview', 'eye');
     btnPreview.id = 'docPreviewBtn';
     btnPreview.setAttribute('aria-pressed', 'true');
     layout.append(btnPreview);
@@ -141,12 +157,14 @@
     editor.setAttribute('autocorrect', 'off');
     editor.setAttribute('autocapitalize', 'off');
     editor.setAttribute('aria-label', IexaI18n.t('doc.body'));
+    editor.dataset.i18nAria = 'doc.body';
     editorWrap.appendChild(editor);
 
     const previewWrap = el('div', 'doc-preview-wrap');
     const preview = el('div', 'doc-preview message-content');
     preview.id = 'docPreview';
     preview.setAttribute('aria-label', IexaI18n.t('doc.previewLabel'));
+    preview.dataset.i18nAria = 'doc.previewLabel';
     previewWrap.appendChild(preview);
 
     body.append(editorWrap, previewWrap);
@@ -174,8 +192,9 @@
 
   // ---- status / dirty ------------------------------------------------------
 
-  function setStatus(tone, text) {
-    state.status = { tone, text };
+  function setStatus(tone, key, params, prefix = '', suffix = '') {
+    const text = prefix + IexaI18n.t(key, params) + suffix;
+    state.status = { tone, text, key, params, prefix, suffix };
     if (!ui) return;
     ui.status.dataset.tone = tone;
     ui.status.textContent = text;
@@ -208,6 +227,17 @@
     if (!ui) return;
     ui.btnUndo.disabled = state.historyIndex <= 0;
     ui.btnRedo.disabled = state.historyIndex >= state.history.length - 1;
+  }
+
+  function refreshLocale() {
+    if (!ui) return;
+    IexaI18n.apply(ui.host);
+    refreshDirty();
+    refreshCounts();
+    runSearch(true);
+    const { tone, key, params, prefix, suffix } = state.status;
+    const time = new Date(state.lastSavedAt).toLocaleTimeString(IexaI18n.getLocale(), { hour: '2-digit', minute: '2-digit' });
+    setStatus(tone, key, key === 'doc.savedAt' ? { time } : params, prefix, suffix);
   }
 
   // ---- history -------------------------------------------------------------
@@ -262,14 +292,22 @@
 
   // ---- loading -------------------------------------------------------------
 
-  function loadDocument({ text, path, name, mtimeMs }) {
+  function loadDocument({ text, path, name, mtimeMs, revision, projectRoot }) {
     if (!ui) return;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+    state.documentId++;
+    state.projectRoot = projectRoot || null;
+    state.saving = false;
+    state.lastSavedAt = 0;
+    state.composing = false;
     ui.editor.value = text;
     state.path = path || '';
-    state.name = name || IexaI18n.t('doc.untitled');
+    state.name = name || '';
     state.mtimeMs = mtimeMs || 0;
-    state.savedText = text;
-    state.history = [text];
+    state.revision = revision || null;
+    state.savedText = ui.editor.value;
+    state.history = [ui.editor.value];
     state.historyIndex = 0;
     state.lastSnapshotAt = 0;
     state.searchHits = [];
@@ -280,12 +318,25 @@
     refreshCounts();
     refreshHistoryButtons();
     renderPreview();
-    setStatus('idle', path ? IexaI18n.t('doc.opened') : IexaI18n.t('doc.newUnsaved'));
+    setStatus('idle', path ? 'doc.opened' : 'doc.newUnsaved');
   }
 
-  function newDocument() {
-    loadDocument({ text: '', path: '', name: IexaI18n.t('doc.untitled') });
-    setStatus('idle', IexaI18n.t('doc.newDoc'));
+  async function replaceDocument(next, epoch) {
+    if (!ui || epoch !== replacementEpoch) return false;
+    refreshDirty();
+    const id = state.documentId;
+    const text = ui.editor.value;
+    if ((state.dirty || state.saving) && !(await window.IexaDialogs?.confirm(IexaI18n.t('doc.discardConfirm')))) return false;
+    // A confirmation only covers the document and text that it presented.
+    if (epoch !== replacementEpoch || id !== state.documentId || text !== ui.editor.value) return false;
+    loadDocument(next);
+    return true;
+  }
+
+  async function newDocument() {
+    init();
+    if (!(await replaceDocument({ text: '', projectRoot: activeProjectRoot() }, ++replacementEpoch))) return;
+    setStatus('idle', 'doc.newDoc');
     ui?.editor.focus();
   }
 
@@ -296,45 +347,58 @@
     // idempotent, so calling it here is safe even if the nav already ran.
     navigateToDoc();
     init();
+    const epoch = ++replacementEpoch;
+    const root = activeProjectRoot();
+    const sessionId = typeof currentSessionId === 'string' ? currentSessionId : '';
     const index = Number(messageEl.dataset.messageIndex);
+    const sessionTitle = document.querySelector('.session-item.active .session-item-title')?.textContent?.trim();
     let text = '';
     let title = IexaI18n.t('doc.untitled');
-    const contentEl = messageEl.querySelector('.message-content');
-    // The live element keeps the exact source; a restored one has to be re-read.
-    if (contentEl && typeof contentEl._markdownSource === 'string') text = contentEl._markdownSource;
+    // The message owns the full source across text/tool/text segments.
+    if (typeof messageEl._assistantText === 'string') text = messageEl._assistantText;
+    else {
+      const segments = Array.from(messageEl.querySelectorAll('.message-content'));
+      if (segments.every(node => typeof node._markdownSource === 'string')) text = segments.map(node => node._markdownSource).join('');
+    }
     if (!text) {
       try {
-        const sessionId = typeof currentSessionId === 'string' ? currentSessionId : '';
         const response = await fetch(`${base()}/api/sessions/${encodeURIComponent(sessionId)}`);
         if (!response.ok) throw new Error(IexaI18n.t('doc.sessionLoadFailed'));
         const data = await response.json();
         const message = Number.isInteger(index) ? (data.messages || [])[index] : null;
         if (message && typeof message.content === 'string') text = message.content;
       } catch (error) {
-        setStatus('error', IexaI18n.t('doc.readFailed', { error: error.message || error }));
+        if (epoch === replacementEpoch) setStatus('error', 'doc.readFailed', { error: error.message || error });
         return;
       }
     }
-    if (!text) { setStatus('error', IexaI18n.t('doc.noEditableBody')); return; }
-    const sessionTitle = document.querySelector('.session-item.active .session-item-title')?.textContent?.trim();
+    if (epoch !== replacementEpoch) return;
+    if (!text) { setStatus('error', 'doc.noEditableBody'); return; }
     if (sessionTitle) title = sessionTitle.slice(0, 40);
-    loadDocument({ text, path: '', name: `${title}.md` });
-    setStatus('idle', IexaI18n.t('doc.copyCreated'));
+    if (!(await replaceDocument({ text, path: '', name: `${title}.md`, projectRoot: root }, epoch))) return;
+    setStatus('idle', 'doc.copyCreated');
     navigateToDoc();
   }
 
-  async function openFile(relPath) {
+  async function openFile(relPath, root = activeProjectRoot()) {
+    init();
     const path = String(relPath || '').replace(/\\/g, '/');
     if (!path) return;
-    setStatus('idle', IexaI18n.t('doc.opening'));
+    const epoch = ++replacementEpoch;
+    if (!root) { setStatus('error', 'doc.noProject'); return; }
+    setStatus('idle', 'doc.opening');
     try {
-      const response = await fetch(`${base()}/api/fs/read?path=${encodeURIComponent(path)}`);
+      const response = await fetch(`${base()}/api/fs/read?mode=edit&projectRoot=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`);
       const data = await response.json();
+      if (epoch !== replacementEpoch) return;
       if (!response.ok) throw new Error(data.error || IexaI18n.t('doc.openFailed'));
-      loadDocument({ text: data.content || '', path: data.path || path, name: data.name || path.split('/').pop(), mtimeMs: data.mtimeMs });
-      setStatus('ok', '' + IexaI18n.t('doc.opened') + ' ' + (data.path || path));
+      if (data.truncated !== false || typeof data.content !== 'string' || !/^[a-f0-9]{64}$/.test(data.revision) || data.projectRoot !== root) {
+        throw new Error(IexaI18n.t('doc.openFailed'));
+      }
+      if (!(await replaceDocument({ text: data.content, path: data.path || path, name: data.name || path.split('/').pop(), mtimeMs: data.mtimeMs, revision: data.revision, projectRoot: data.projectRoot }, epoch))) return;
+      setStatus('ok', 'doc.opened', null, '', ' ' + (data.path || path));
     } catch (error) {
-      setStatus('error', '' + IexaI18n.t('doc.openFailed') + '：' + (error.message || error));
+      if (epoch === replacementEpoch) setStatus('error', 'doc.openFailed', null, '', '：' + (error.message || error));
     }
   }
 
@@ -347,6 +411,11 @@
 
   async function save({ saveAs = false } = {}) {
     if (!ui || state.saving) return;
+    const id = state.documentId;
+    const root = state.projectRoot || activeProjectRoot();
+    if (!root) { setStatus('error', 'doc.noProject'); return; }
+    // Bind a draft created without a project at its first save attempt.
+    state.projectRoot = root;
     let target = state.path;
     if (saveAs || !target) {
       const initial = state.path || state.name || 'document.md';
@@ -356,33 +425,48 @@
       if (!target) return;
       if (!/\.(md|markdown|txt)$/i.test(target)) target += '.md';
     }
+    if (id !== state.documentId || state.saving) return;
+    const snapshot = {
+      documentId: id, projectRoot: root, path: target, text: ui.editor.value,
+      revision: target === state.path ? state.revision : null,
+    };
     state.saving = true;
     refreshDirty();
-    setStatus('idle', IexaI18n.t('doc.saving'));
+    setStatus('idle', 'doc.saving');
+    let saved = false;
     try {
       const response = await fetch(`${base()}/api/fs/write`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          path: target,
-          content: ui.editor.value,
-          expectedMtimeMs: target === state.path ? state.mtimeMs : 0,
+          mode: 'edit',
+          projectRoot: snapshot.projectRoot,
+          path: snapshot.path,
+          content: snapshot.text,
+          expectedRevision: snapshot.revision,
         }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || IexaI18n.t('doc.saveFailed', { status: response.status }));
+      if (snapshot.documentId !== state.documentId) return;
+      if (data.projectRoot !== snapshot.projectRoot || !/^[a-f0-9]{64}$/.test(data.revision)) throw new Error(IexaI18n.t('doc.saveFailed', { status: response.status }));
       state.path = data.path || target;
       state.name = data.name || state.path.split('/').pop();
       state.mtimeMs = data.mtimeMs || 0;
-      state.savedText = ui.editor.value;
+      state.revision = data.revision;
+      state.savedText = snapshot.text;
       state.lastSavedAt = Date.now();
-      setStatus('ok', IexaI18n.t('doc.savedAt', { time: new Date().toLocaleTimeString(IexaI18n.getLocale(), { hour: '2-digit', minute: '2-digit' }) }));
+      saved = true;
+      setStatus('ok', 'doc.savedAt', { time: new Date(state.lastSavedAt).toLocaleTimeString(IexaI18n.getLocale(), { hour: '2-digit', minute: '2-digit' }) });
     } catch (error) {
       // The buffer is never discarded: the user can retry or copy the text out.
-      setStatus('error', (error.message || String(error)) + IexaI18n.t('doc.contentKept'));
+      if (snapshot.documentId === state.documentId) setStatus('error', 'doc.contentKept', null, error.message || String(error));
     } finally {
-      state.saving = false;
-      refreshDirty();
+      if (snapshot.documentId === state.documentId) {
+        state.saving = false;
+        refreshDirty();
+        if (saved && state.dirty) scheduleAutosave();
+      }
     }
   }
 
@@ -397,7 +481,7 @@
 
   // ---- search --------------------------------------------------------------
 
-  function runSearch(reset) {
+  function runSearch(reset, focus = false) {
     if (!ui) return;
     const query = ui.searchInput.value;
     if (!query) {
@@ -423,18 +507,20 @@
     if (state.searchIndex >= state.searchHits.length) state.searchIndex = 0;
     const start = state.searchHits[state.searchIndex];
     ui.searchCount.textContent = `${state.searchIndex + 1}/${state.searchHits.length}`;
-    ui.editor.focus();
-    ui.editor.setSelectionRange(start, start + query.length);
+    if (focus) ui.editor.focus();
+    // Live search may select a result without moving keyboard focus or the
+    // caret when the user is editing the body.
+    if (focus || document.activeElement !== ui.editor) ui.editor.setSelectionRange(start, start + query.length);
     // Bring the match into view without moving the caret's scroll anchor blindly.
     const ratio = start / Math.max(1, ui.editor.value.length);
-    ui.editor.scrollTop = Math.max(0, ratio * ui.editor.scrollHeight - ui.editor.clientHeight / 2);
+    if (focus) ui.editor.scrollTop = Math.max(0, ratio * ui.editor.scrollHeight - ui.editor.clientHeight / 2);
   }
 
   function stepSearch(direction) {
-    if (!state.searchHits.length) { runSearch(true); return; }
+    if (!state.searchHits.length) { runSearch(true, true); return; }
     const total = state.searchHits.length;
     state.searchIndex = ((state.searchIndex + direction) % total + total) % total;
-    runSearch(false);
+    runSearch(false, true);
   }
 
   // ---- file picker ---------------------------------------------------------
@@ -443,8 +529,8 @@
     document.getElementById('docPicker')?.remove();
   }
 
-  async function listDirectory(rel) {
-    const response = await fetch(`${base()}/api/fs/list?path=${encodeURIComponent(rel || '.')}`);
+  async function listDirectory(rel, root) {
+    const response = await fetch(`${base()}/api/fs/list?projectRoot=${encodeURIComponent(root)}&path=${encodeURIComponent(rel || '.')}`);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || IexaI18n.t('doc.listFailed', { status: response.status }));
     return data;
@@ -452,12 +538,15 @@
 
   /** Minimal in-place picker: only directories and Markdown-ish files are listed. */
   function openPicker(startPath) {
+    const root = activeProjectRoot();
+    if (!root) { setStatus('error', 'doc.noProject'); return; }
     closePicker();
     const overlay = el('div', 'doc-picker-overlay');
     overlay.id = 'docPicker';
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', IexaI18n.t('doc.openMarkdown'));
+    overlay.dataset.i18nAria = 'doc.openMarkdown';
 
     const panel = el('div', 'doc-picker');
     const head = el('div', 'doc-picker-head');
@@ -466,6 +555,8 @@
     close.type = 'button';
     close.title = IexaI18n.t('doc.close');
     close.setAttribute('aria-label', IexaI18n.t('doc.close'));
+    close.dataset.i18nTitle = 'doc.close';
+    close.dataset.i18nAria = 'doc.close';
     close.appendChild(icon('close'));
     head.append(crumb, close);
     const list = el('div', 'doc-picker-list');
@@ -486,13 +577,17 @@
 
     const render = async (rel) => {
       crumb.textContent = rel === '.' ? IexaI18n.t('doc.projectRoot') : rel;
+      if (rel === '.') crumb.dataset.i18n = 'doc.projectRoot';
+      else delete crumb.dataset.i18n;
       list.replaceChildren(el('div', 'doc-picker-empty', IexaI18n.t('doc.reading')));
+      list.firstChild.dataset.i18n = 'doc.reading';
       try {
-        const data = await listDirectory(rel);
+        const data = await listDirectory(rel, root);
         const entries = (data.entries || []).filter((entry) =>
           entry.type === 'dir' ? true : /\.(md|markdown|txt)$/i.test(entry.name));
         if (!entries.length) {
           list.replaceChildren(el('div', 'doc-picker-empty', IexaI18n.t('doc.noMarkdown')));
+          list.firstChild.dataset.i18n = 'doc.noMarkdown';
           return;
         }
         const fragment = document.createDocumentFragment();
@@ -500,6 +595,7 @@
           const up = el('button', 'doc-picker-row');
           up.type = 'button';
           up.appendChild(el('span', 'doc-picker-name', IexaI18n.t('doc.parent')));
+          up.firstChild.dataset.i18n = 'doc.parent';
           up.addEventListener('click', () => void render(rel.split('/').slice(0, -1).join('/') || '.'));
           fragment.appendChild(up);
         }
@@ -511,9 +607,10 @@
           row.appendChild(el('span', 'doc-picker-meta', entry.type === 'dir'
             ? IexaI18n.t('doc.folder')
             : Math.max(1, Math.round(entry.size / 1024)) + ' KB'));
+          if (entry.type === 'dir') row.lastChild.dataset.i18n = 'doc.folder';
           row.addEventListener('click', () => {
             if (entry.type === 'dir') void render(entry.path);
-            else { closePicker(); void openFile(entry.path); }
+            else { closePicker(); void openFile(entry.path, root); }
           });
           fragment.appendChild(row);
         }
@@ -563,14 +660,10 @@
     // Let the browser's own undo stack stay authoritative for Ctrl+Z inside the
     // textarea; the buttons drive ours, which is why we only intercept above.
 
-    document.getElementById('docNewBtn').addEventListener('click', async () => {
-      // A blocking window.confirm is what this project replaced app-wide.
-      if (state.dirty && !(await window.IexaDialogs?.confirm(IexaI18n.t('doc.discardConfirm')))) return;
-      newDocument();
-    });
+    document.getElementById('docNewBtn').addEventListener('click', () => void newDocument());
     document.getElementById('docOpenBtn').addEventListener('click', () => {
       const project = typeof projectRoot !== 'undefined' ? projectRoot : null;
-      if (!project) { setStatus('error', IexaI18n.t('doc.noProject')); return; }
+      if (!project) { setStatus('error', 'doc.noProject'); return; }
       openPicker('.');
     });
     document.getElementById('docSaveBtn').addEventListener('click', () => void save());
@@ -588,13 +681,16 @@
       ui.previewWrap.hidden = !showing;
       ui.editorWrap.hidden = showing;
       ui.btnPreview.setAttribute('aria-pressed', String(showing));
-      ui.btnPreview.querySelector('span:last-child').textContent = showing ? IexaI18n.t('doc.edit') : IexaI18n.t('doc.preview');
+      const label = ui.btnPreview.querySelector('span:last-child');
+      label.dataset.i18n = showing ? 'doc.edit' : 'doc.preview';
+      label.textContent = IexaI18n.t(label.dataset.i18n);
       if (showing) renderPreview();
       else ui.editor.focus();
     });
 
     // A first empty document so the view is never blank.
-    if (!state.history.length) newDocument();
+    if (!state.history.length) loadDocument({ text: '', projectRoot: activeProjectRoot() });
+    IexaI18n.onLocaleChange(refreshLocale);
   }
 
   window.IexaDoc = Object.freeze({

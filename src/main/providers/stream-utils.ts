@@ -1,5 +1,6 @@
 import { ProviderError } from './ProviderError';
 import { modelRequestHeaders } from './RequestHeaders';
+import { decodeDiagnostic } from '../encoding/DiagnosticDecoder';
 
 export const STREAM_RETRY_DELAYS_MS = [2000, 5000, 10000];
 
@@ -30,6 +31,33 @@ export function abortableSleep(delayMs: number, signal?: AbortSignal | null): Pr
 
 export function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
+}
+
+/** Inspect a small error envelope before retrying; never drain an unlimited body. */
+async function readRetryDiagnostic(response: Response, signal?: AbortSignal | null): Promise<Buffer | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  let complete = false;
+  const deadline = Date.now() + 1000;
+  try {
+    while (Date.now() < deadline) {
+      const { done, value } = await readWithTimeout(reader, Math.max(1, deadline - Date.now()), signal || undefined);
+      if (done) { complete = true; return Buffer.concat(chunks, length); }
+      if (value) {
+        length += value.byteLength;
+        if (length > 64 * 1024) return undefined;
+        chunks.push(value);
+      }
+    }
+  } catch {
+    throwIfAborted(signal);
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return undefined;
 }
 
 export async function fetchWithRetry(
@@ -74,9 +102,21 @@ export async function fetchWithRetry(
         throwIfAborted(signal);
       }
       if (response.ok || !isRetryableStatus(response.status) || attempt === attempts - 1) return response;
-      // Do not buffer (or await draining) an arbitrarily large/erroring body.
-      void response.body?.cancel().catch(() => {});
-      lastError = new Error(`HTTP ${response.status}`);
+      const body = await readRetryDiagnostic(response, signal);
+      if (body) {
+        const charset = response.headers.get('content-type')?.match(/charset\s*=\s*["']?([^\s;"']+)/i)?.[1];
+        const error = ProviderError.http(response.status, decodeDiagnostic(body, charset));
+        if (!error.retryable) {
+          // The adapter still owns HTTP errors and must receive the original
+          // envelope after transport classification consumed its body.
+          return new Response(Uint8Array.from(body), {
+            status: response.status, statusText: response.statusText, headers: response.headers,
+          });
+        }
+        lastError = error;
+      } else {
+        lastError = new Error(`HTTP ${response.status}`);
+      }
     } catch (error) {
       throwIfAborted(signal);
       if (!ProviderError.from(error).retryable || attempt === attempts - 1) throw error;

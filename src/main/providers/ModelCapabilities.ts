@@ -72,6 +72,9 @@ export function maxThinkingLevel(provider: string, model: string, levels?: reado
   if (isGlm53FlashModel(m)) return 'high';
   // Current Claude families use adaptive thinking; keep the UI control visible.
   if (p === 'anthropic' && /(?:^|[/:-])claude-(?:opus|sonnet)-(?:[5-9]|4-[6-9])(?:-|$)/.test(m)) return 'max';
+  // Standard Claude 4/4.1/4.5 IDs put the model name before the generation.
+  // These use the existing manual budget path rather than adaptive thinking.
+  if (p === 'anthropic' && /(?:^|[/:-])claude-(?:opus|sonnet)-4(?:-|$)/.test(m)) return 'max';
   const knownDeepSeekThinkingModel =
     /(^|[/:-])deepseek-(?:chat|reasoner|r1)(?:[/:-]|$)/.test(m) ||
     /(^|[/:-])deepseek-ai[/:-]deepseek-(?:r1|v3)(?:[/:-]|$)/.test(m) ||

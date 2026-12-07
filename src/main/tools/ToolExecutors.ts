@@ -131,7 +131,7 @@ async function inspectFileTextFormat(filePath: string, probe: Buffer): Promise<T
   return await validateEncodedText(filePath, gbFormat) ? gbFormat : undefined;
 }
 
-function decodeText(bytes: Buffer): { text: string; format: TextFormat } | undefined {
+export function decodeText(bytes: Buffer): { text: string; format: TextFormat } | undefined {
   const format = inspectTextFormat(bytes);
   if (!format) return undefined;
   return { text: iconv.decode(bytes.subarray(format.bom.length), format.encoding), format };
@@ -689,14 +689,26 @@ export class WebSearch {
     } catch (error) {
       return { output: `TinyFish 搜索失败：${(error as Error).message}`, success: false, error: 'TINYFISH_SEARCH_FAILED', metadata: { query: q, provider: 'tinyfish' } };
     }
-    const suffix = Number.isSafeInteger(recencyDays) && recencyDays! > 0 ? `&filters=ex1%3a%22ez${Math.min(3650, recencyDays!)}%22` : '';
+    const days = Number.isFinite(recencyDays) && recencyDays! > 0 ? Math.min(3650, Math.max(1, Math.floor(recencyDays!))) : undefined;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const today = Math.floor(Date.now() / dayMs);
+    const date = (day: number): string => new Date(day * dayMs).toISOString().slice(0, 10);
+    const since = days === undefined ? undefined : date(today - days);
+    const googleQuery = since ? `${q} after:${since} before:${date(today + 1)}` : q;
+    const bingSuffix = days === undefined ? '' : `&filters=${encodeURIComponent(`ex1:"ez5_${today - days}_${today}"`)}`;
+    // HTML DuckDuckGo exposes day/week presets, not custom date intervals.
+    // Bing RSS has no confirmed date-filter contract; use HTML for dated queries.
+    const duckPeriod = days === 1 ? 'd' : days === 7 ? 'w' : undefined;
     const providers = [
-      `https://www.google.com/search?q=${encodeURIComponent(q)}&num=${limit}`,
-      `https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}${suffix}`,
-      `https://www.bing.com/search?q=${encodeURIComponent(q)}&count=${limit}${suffix}`,
-      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
+      `https://www.google.com/search?q=${encodeURIComponent(googleQuery)}&num=${limit}`,
+      ...(days === undefined ? [`https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}`] : []),
+      `https://www.bing.com/search?q=${encodeURIComponent(q)}&count=${limit}${bingSuffix}`,
+      ...(days === undefined || duckPeriod ? [`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}${duckPeriod ? `&df=${duckPeriod}` : ''}`] : []),
     ];
-    const failures: string[] = [];
+    const failures: string[] = days === undefined ? [] : [
+      'www.bing.com (RSS): 已跳过，无法确认此源支持指定日期范围。',
+      ...(duckPeriod ? [] : ['html.duckduckgo.com: 已跳过，此源仅支持最近 1 或 7 天的指定窗口。']),
+    ];
     for (const endpoint of providers) {
       try {
         const response = await this.network.fetch(endpoint, {
@@ -708,7 +720,7 @@ export class WebSearch {
         const results = endpoint.includes('format=rss') ? this.parseBingRss(html, limit) : endpoint.includes('bing.com') ? this.parseBing(html, limit) : endpoint.includes('duckduckgo') ? this.parseDuck(html, limit) : this.parseGoogle(html, limit);
         if (!results.length) { failures.push(`${new URL(endpoint).hostname}: 无可解析结果`); continue; }
         const output = results.map((item, i) => `${i + 1}. ${item.title}\nURL: ${item.url}\n来源: ${item.domain}\n摘要: ${item.snippet}`).join('\n\n');
-        return { output: `搜索词：${q}\n\n${output}`, success: true, metadata: { query: q, provider: new URL(endpoint).hostname, results } };
+        return { output: `搜索词：${q}\n\n${output}`, success: true, metadata: { query: q, provider: new URL(endpoint).hostname, results, ...(days === undefined ? {} : { recencyDays: days, dateRange: { from: since, to: date(today) } }) } };
       } catch (error) { failures.push(`${new URL(endpoint).hostname}: ${(error as Error).message}`); }
     }
     return { output: `联网搜索失败：所有搜索源均未返回可解析结果。\n${failures.join('\n')}`, success: false, error: 'SEARCH_ALL_PROVIDERS_FAILED', metadata: { query: q, failures } };

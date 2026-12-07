@@ -89,7 +89,12 @@ export class AgentRuntime {
       onToolResult: (id, result) => { this.trace.event('tool_finished', { id, success: result.success, durationMs: result.durationMs }); this.metrics.increment(result.success ? 'tools_succeeded' : 'tools_failed'); if (typeof result.durationMs === 'number') this.metrics.observe('tool_duration_ms', result.durationMs); request.callbacks.onToolResult(id, result); },
       onRetry: (attempt, delayMs, error) => { this.trace.event('retry', { attempt, delayMs, error }); this.metrics.increment('retries'); request.callbacks.onRetry?.(attempt, delayMs, error); },
       onUsage: (usage) => { this.costs.record(usage); this.metrics.increment('provider_calls'); this.trace.event('provider_usage', { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, ...(usage.cacheReadInputTokens != null ? { cacheReadInputTokens: usage.cacheReadInputTokens } : {}) }); request.callbacks.onUsage(usage); },
-      onDone: (reason) => { this.metrics.increment('runs_completed'); this.trace.event('run_completed', { reason }); terminal = () => { this.finish('completed'); request.callbacks.onDone(reason); }; }, onError: (error) => { this.metrics.increment('runs_failed'); this.trace.event('run_failed', { error }); terminal = () => { this.finish('failed'); request.callbacks.onError(error); }; }, onCancelled: () => { this.metrics.increment('runs_cancelled'); this.trace.event('run_cancelled'); terminal = () => { this.finish('cancelled'); request.callbacks.onCancelled(); }; },
+      onDone: (reason) => {
+        const completed = reason === 'endTurn';
+        this.metrics.increment(completed ? 'runs_completed' : 'runs_failed');
+        this.trace.event(completed ? 'run_completed' : 'run_failed', { reason });
+        terminal = () => { this.finish(completed ? 'completed' : 'failed'); request.callbacks.onDone(reason); };
+      }, onError: (error) => { this.metrics.increment('runs_failed'); this.trace.event('run_failed', { error }); terminal = () => { this.finish('failed'); request.callbacks.onError(error); }; }, onCancelled: () => { this.metrics.increment('runs_cancelled'); this.trace.event('run_cancelled'); terminal = () => { this.finish('cancelled'); request.callbacks.onCancelled(); }; },
     };
     this.activeRun = true;
     try {
@@ -172,6 +177,7 @@ export class AgentRuntime {
   getState(): AgentState & { toolExecutions: ReturnType<ToolRuntime['getToolExecutions']> } { return { ...this.state, budget: this.budget.snapshot(), toolExecutions: this.tools.getToolExecutions() }; }
   getObservability(): { metrics: Record<string, number>; cost: ReturnType<CostTracker['snapshot']>; trace: ReturnType<Trace['snapshot']> } { return { metrics: this.metrics.snapshot(), cost: this.costs.snapshot(), trace: this.trace.snapshot() }; }
   getHistoryLength(): number { return this.loop.getHistoryLength(); }
+  getGeminiHistory(): ReturnType<AgentLoop['getGeminiHistory']> { return this.loop.getGeminiHistory(); }
   scrubAssistantText(scrub: (text: string) => string): void { this.loop.scrubAssistantText(scrub); }
   toolDefinitions(): AgentToolDefinition[] {
     const inherited = this.syncInheritedDynamicTools();

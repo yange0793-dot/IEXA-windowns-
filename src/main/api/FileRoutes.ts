@@ -13,10 +13,12 @@
 import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { URL } from 'url';
 import { jsonReply, readBody, HttpError, handleHttpError } from './HttpServer';
 import { resolveScopedPath } from '../security/PathSandbox';
 import { searchProjectText } from '../search/ProjectSearch';
+import { withFileLocks } from '../tools/FileWriteLocks';
 
 export interface RegisteredArtifact {
   path: string;
@@ -29,6 +31,8 @@ export interface FileRouteContext {
   workspaceDir: string;
   /** Root of the project currently open in the workbench, if any. */
   getProjectRoot(): string | null;
+  /** Picker-authorized project roots that remain writable after switching projects. */
+  authorizedProjectRoots?(): string[];
   /** Project roots of every stored session, for read-only artifact access. */
   sessionProjectRoots(): string[];
   artifacts: Map<string, RegisteredArtifact>;
@@ -162,6 +166,24 @@ export function sanitizeFileName(name: string): string {
 function resolveProjectPath(rel: string, ctx: FileRouteContext): string | null {
   const root = ctx.getProjectRoot(); if (!root) return null;
   try { return resolveScopedPath(rel || '.', [root]); } catch { return null; }
+}
+
+const DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
+const fileRevision = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+
+/** A supplied root selects an existing authorization; it never grants one. */
+function documentProjectRoot(requested: unknown, ctx: FileRouteContext): string {
+  const selected = requested === undefined ? ctx.getProjectRoot() : requested;
+  if (!selected) throw new HttpError(400, '尚未打开项目');
+  if (typeof selected !== 'string' || !path.isAbsolute(selected)) throw new HttpError(400, '项目根目录无效');
+  const same = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const absolute = path.resolve(selected);
+  const roots = [ctx.getProjectRoot(), ...(ctx.authorizedProjectRoots?.() || [])];
+  if (!roots.some(root => root && same(path.resolve(root), absolute))) throw new HttpError(403, '项目授权已失效，请重新打开原项目后保存');
+  // Refuse roots replaced with a symlink after authorization.
+  const canonical = fs.realpathSync.native(absolute);
+  if (!same(canonical, absolute) || !fs.statSync(canonical).isDirectory()) throw new HttpError(403, '项目根目录已变化，请重新打开项目');
+  return canonical;
 }
 
 /** Resolve HTML preview files while preserving a virtual directory for relative assets. */
@@ -368,13 +390,15 @@ export async function handleFileRoute(
 
     if (url.pathname === '/api/fs/list' && req.method === 'GET') {
       try {
-        const projectRoot = ctx.getProjectRoot();
+        const requestedRoot = url.searchParams.get('projectRoot');
+        const projectRoot = requestedRoot === null ? ctx.getProjectRoot() : documentProjectRoot(requestedRoot, ctx);
         if (!projectRoot) {
           jsonReply(res, 200, { root: null, path: '.', entries: [], empty: true });
           return true;
         }
         const rel = (url.searchParams.get('path') || '.').replace(/\\/g, '/');
-        const target = resolveProjectPath(rel, ctx);
+        let target: string | null;
+        try { target = resolveScopedPath(rel, [projectRoot]); } catch { target = null; }
         if (target && isPrivateFile(target)) { jsonReply(res, 403, { error: '应用内部或秘密文件不在展示范围。' }); return true; }
         if (!target) {
           jsonReply(res, 400, { error: '路径无效' });
@@ -425,48 +449,57 @@ export async function handleFileRoute(
           empty: false,
         });
       } catch (err) {
-        jsonReply(res, 500, { error: (err as Error).message });
+        jsonReply(res, err instanceof HttpError ? err.status : 500, { error: (err as Error).message });
       }
       return true;
     }
 
     if (url.pathname === '/api/fs/read' && req.method === 'GET') {
       try {
-        const projectRoot = ctx.getProjectRoot();
-        if (!projectRoot) {
-          jsonReply(res, 400, { error: '尚未打开项目' });
-          return true;
-        }
+        const editing = url.searchParams.get('mode') === 'edit';
+        const requestedRoot = url.searchParams.get('projectRoot');
+        if (editing && requestedRoot === null) throw new HttpError(400, '编辑文档需要 projectRoot');
+        const projectRoot = documentProjectRoot(requestedRoot === null ? undefined : requestedRoot, ctx);
         const rel = (url.searchParams.get('path') || '').replace(/\\/g, '/');
-        const target = resolveProjectPath(rel, ctx);
+        let target: string | null;
+        try { target = resolveScopedPath(rel || '.', [projectRoot]); } catch { target = null; }
         if (target && isPrivateFile(target)) { jsonReply(res, 403, { error: '应用内部或秘密文件不在展示范围。' }); return true; }
         if (!target || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
           jsonReply(res, 404, { error: '文件不存在' });
           return true;
         }
         const st = fs.statSync(target);
-        if (st.size > 512 * 1024) {
-          jsonReply(res, 400, { error: '文件过大（>512KB），请用对话工具读取' });
+        const limit = editing ? DOCUMENT_MAX_BYTES : 512 * 1024;
+        if (st.size > limit) {
+          jsonReply(res, 400, { error: editing ? '文档过大（>2MB）' : '文件过大（>512KB），请用对话工具读取' });
           return true;
         }
         const buf = fs.readFileSync(target);
-        const sample = buf.subarray(0, Math.min(8000, buf.length));
+        if (buf.length > limit) throw new HttpError(400, editing ? '文档过大（>2MB）' : '文件过大（>512KB），请用对话工具读取');
+        const sample = editing ? buf : buf.subarray(0, Math.min(8000, buf.length));
         let nulls = 0;
         for (let i = 0; i < sample.length; i++) if (sample[i] === 0) nulls++;
         if (nulls > 0) {
           jsonReply(res, 400, { error: '二进制文件，无法预览' });
           return true;
         }
-        let text = buf.toString('utf-8');
-        if (text.length > 80000) text = text.substring(0, 80000) + '\n\n…（已截断）';
+        let text: string;
+        try { text = editing ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf) : buf.toString('utf-8'); }
+        catch { throw new HttpError(400, '文档不是 UTF-8 文本，请先转换编码'); }
+        const truncated = !editing && text.length > 80000;
+        if (truncated) text = text.substring(0, 80000) + '\n\n…（已截断）';
         jsonReply(res, 200, {
+          projectRoot,
           path: path.relative(projectRoot, target).replace(/\\/g, '/'),
           name: path.basename(target),
           size: st.size,
           content: text,
+          truncated,
+          mtimeMs: Math.round(st.mtimeMs),
+          revision: fileRevision(buf),
         });
       } catch (err) {
-        jsonReply(res, 500, { error: (err as Error).message });
+        jsonReply(res, err instanceof HttpError ? err.status : 500, { error: (err as Error).message });
       }
       return true;
     }
@@ -509,44 +542,59 @@ export async function handleFileRoute(
     }
     if (url.pathname === '/api/fs/write' && req.method === 'POST') {
       try {
-        const projectRoot = ctx.getProjectRoot();
-        if (!projectRoot) { jsonReply(res, 400, { error: '尚未打开项目' }); return true; }
         let body: any;
-        try { body = JSON.parse(await readBody(req) || '{}'); } catch { jsonReply(res, 400, { error: '请求体不是合法 JSON' }); return true; }
+        try { body = JSON.parse(await readBody(req, DOCUMENT_MAX_BYTES * 6 + 65536) || '{}'); } catch { jsonReply(res, 400, { error: '请求体不是合法 JSON' }); return true; }
+        const editing = body?.mode === 'edit';
+        if (editing && typeof body?.projectRoot !== 'string') throw new HttpError(400, '编辑文档需要 projectRoot');
+        const projectRoot = documentProjectRoot(body?.projectRoot, ctx);
         const rel = String(body?.path || '').replace(/\\/g, '/');
         if (!rel) { jsonReply(res, 400, { error: '缺少 path' }); return true; }
         if (typeof body?.content !== 'string') { jsonReply(res, 400, { error: '缺少 content' }); return true; }
         const content: string = body.content;
-        if (Buffer.byteLength(content, 'utf-8') > 2 * 1024 * 1024) { jsonReply(res, 400, { error: '文档过大（>2MB）' }); return true; }
+        const bytes = Buffer.from(content, 'utf-8');
+        if (bytes.length > DOCUMENT_MAX_BYTES) { jsonReply(res, 400, { error: '文档过大（>2MB）' }); return true; }
+        if (bytes.includes(0)) throw new HttpError(400, '二进制内容无法作为文档保存');
+        const hasRevision = Object.prototype.hasOwnProperty.call(body, 'expectedRevision');
+        if ((editing && !hasRevision) || (hasRevision && body.expectedRevision !== null && (typeof body.expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(body.expectedRevision)))) {
+          throw new HttpError(400, '缺少或无效的 expectedRevision');
+        }
         // allowMissing: the editor creates new documents as well as updating them.
         let target: string;
         try { target = resolveScopedPath(rel, [projectRoot], true); } catch { jsonReply(res, 400, { error: '路径无效或越界' }); return true; }
         if (isPrivateFile(target)) { jsonReply(res, 403, { error: '应用内部或秘密文件不在写入范围。' }); return true; }
-        const existed = fs.existsSync(target);
-        if (existed && fs.statSync(target).isDirectory()) { jsonReply(res, 400, { error: '目标是目录' }); return true; }
-        // A file another program touched after the editor loaded it must not be
-        // silently overwritten; the client decides whether to reload or force.
-        const expected = Number(body?.expectedMtimeMs);
-        if (existed && Number.isFinite(expected) && expected > 0) {
-          const current = Math.round(fs.statSync(target).mtimeMs);
-          if (Math.abs(current - expected) > 1000) {
-            jsonReply(res, 409, { error: '文件已被其他程序修改，请重新加载后再保存', mtimeMs: current });
-            return true;
+        await withFileLocks([target], async () => {
+          documentProjectRoot(projectRoot, ctx);
+          if (resolveScopedPath(rel, [projectRoot], true) !== target) throw new HttpError(409, '保存路径已变化，请重新打开文档');
+          const existed = fs.existsSync(target);
+          if (existed && !fs.statSync(target).isFile()) throw new HttpError(400, '目标是目录');
+          const stat = existed ? fs.statSync(target) : null;
+          const currentMtime = stat ? Math.round(stat.mtimeMs) : 0;
+          const currentRevision = stat && stat.size <= DOCUMENT_MAX_BYTES ? fileRevision(fs.readFileSync(target)) : null;
+          const expected = Number(body?.expectedMtimeMs);
+          // Legacy callers may still use mtime; new files are create-only, and
+          // existing files always require a version. Editor writes use hashes.
+          const conflict = hasRevision ? body.expectedRevision === null ? existed : !existed || body.expectedRevision !== currentRevision
+            : Number.isFinite(expected) && expected > 0 ? !existed || Math.abs(currentMtime - expected) > 1000 : existed;
+          if (conflict) {
+            jsonReply(res, 409, { error: '文件已被其他程序修改，请重新加载后再保存', mtimeMs: currentMtime, revision: currentRevision });
+            return;
           }
-        }
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, content, 'utf-8');
-        const st = fs.statSync(target);
-        jsonReply(res, 200, {
-          ok: true,
-          path: path.relative(projectRoot, target).replace(/\\/g, '/'),
-          name: path.basename(target),
-          size: st.size,
-          created: !existed,
-          mtimeMs: Math.round(st.mtimeMs),
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, bytes, { flag: existed ? 'w' : 'wx' });
+          const st = fs.statSync(target);
+          jsonReply(res, 200, {
+            ok: true,
+            projectRoot,
+            path: path.relative(projectRoot, target).replace(/\\/g, '/'),
+            name: path.basename(target),
+            size: st.size,
+            created: !existed,
+            mtimeMs: Math.round(st.mtimeMs),
+            revision: fileRevision(bytes),
+          });
         });
       } catch (err) {
-        jsonReply(res, 500, { error: (err as Error).message });
+        jsonReply(res, err instanceof HttpError ? err.status : 500, { error: (err as Error).message });
       }
       return true;
     }

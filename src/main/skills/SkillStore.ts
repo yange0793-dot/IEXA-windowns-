@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SkillValidator } from './SkillValidator';
 import { stripBom } from '../persistence/stripBom';
+import { writeTextAtomic } from '../persistence/JsonStore';
 
 export type SkillSource = 'file' | 'paste' | 'bundled' | 'session' | 'url';
 
@@ -170,6 +171,33 @@ export class SkillStore {
     this.skills.unshift(skill);
     this.saveIndex();
     return skill;
+  }
+
+  update(id: string, changes: { content?: string; enabled?: boolean; systemPrompt?: boolean }): Skill | undefined {
+    const current = this.get(id);
+    if (!current) return undefined;
+    if (changes.content !== undefined) this.validator.assertValid(changes.content);
+    const parsed = changes.content === undefined ? undefined : parseSkillMd(changes.content);
+    const updated: Skill = {
+      ...current,
+      name: parsed?.name || current.name,
+      description: parsed?.description || current.description,
+      version: parsed?.version || current.version,
+      body: parsed?.body ?? current.body,
+      enabled: changes.enabled ?? current.enabled,
+      systemPrompt: changes.systemPrompt ?? current.systemPrompt,
+      updatedAt: Date.now(),
+    };
+    const next = this.skills.map(skill => skill.id === id ? updated : skill).sort((a, b) => b.updatedAt - a.updatedAt);
+    const previousContent = changes.content === undefined ? undefined : fs.readFileSync(current.skillPath);
+    if (changes.content !== undefined) writeTextAtomic(current.skillPath, changes.content, false);
+    try { this.saveIndex(next); }
+    catch (error) {
+      if (previousContent !== undefined) writeTextAtomic(current.skillPath, previousContent, false);
+      throw error;
+    }
+    this.skills = next;
+    return updated;
   }
 
   setEnabled(id: string, enabled: boolean): boolean {
@@ -351,9 +379,9 @@ export class SkillStore {
     return { skills: [] };
   }
 
-  private saveIndex(): void {
+  private saveIndex(skills = this.skills): void {
     const index: SkillsIndex = {
-      skills: this.skills.map((s) => ({
+      skills: skills.map((s) => ({
         id: s.id,
         name: s.name,
         description: s.description,
@@ -366,7 +394,7 @@ export class SkillStore {
         systemPrompt: s.systemPrompt,
       })),
     };
-    fs.writeFileSync(this.indexFile, JSON.stringify(index, null, 2), 'utf-8');
+    writeTextAtomic(this.indexFile, JSON.stringify(index, null, 2), false);
   }
 }
 

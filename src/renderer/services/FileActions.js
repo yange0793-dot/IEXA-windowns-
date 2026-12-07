@@ -42,9 +42,22 @@
   }
 
   async function runFile(absolutePath, name) {
-    if (!window.iexaDesktop?.runFile) return { ok: false, error: 'desktop bridge unavailable' };
-    if (!(await confirmRun(name))) return { ok: false, cancelled: true };
-    return window.iexaDesktop.runFile(absolutePath);
+    let result;
+    try {
+      if (!window.iexaDesktop?.runFile) {
+        result = { ok: false, error: 'desktop bridge unavailable' };
+      } else {
+        if (!(await confirmRun(name))) return { ok: false, cancelled: true };
+        result = await window.iexaDesktop.runFile(absolutePath);
+      }
+    } catch (error) {
+      result = { ok: false, error: error.message || 'Run failed' };
+    }
+    if (!result?.ok && !result?.cancelled) {
+      result = result || { ok: false, error: 'Run failed' };
+      window.IexaDialogs?.alert?.(t('fileActions.runFailed', 'Run failed') + ': ' + (result.error || 'Run failed'));
+    }
+    return result;
   }
 
   async function copyPath(absolutePath) {

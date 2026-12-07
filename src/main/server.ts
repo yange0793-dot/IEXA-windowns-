@@ -1108,6 +1108,10 @@ export function clientFileChange<T>(change: T): T {
 
 export function clientMessages(msgs: ChatMessage[]): ChatMessage[] {
   return msgs.map((message) => {
+    if (message.geminiHistory) {
+      const { geminiHistory, ...display } = message;
+      message = display;
+    }
     if (!message.toolCalls || !message.toolCalls.length) return message;
     let changed = false;
     const toolCalls = message.toolCalls.map((call) => {
@@ -1388,7 +1392,7 @@ function loadSessionSummary(sessionId: string): string {
   } catch { return ''; }
 }
 
-function saveSessionContext(sessionId: string, messages: ChatMessage[], summary = '', usage?: ContextUsageSnapshot): void {
+function saveSessionContext(sessionId: string, messages: ChatMessage[], summary?: string, usage?: ContextUsageSnapshot): void {
   // Build a small durable index from the complete history. The chat transcript
   // remains the source of truth; this index carries high-value anchors through
   // restart, model changes and transcript trimming without replaying huge tool
@@ -1457,7 +1461,8 @@ function saveSessionContext(sessionId: string, messages: ChatMessage[], summary 
     if (remaining <= 0) break;
     content += separator + compactContextText(section, remaining);
   }
-  const state: DurableSessionContext = { version: 2, sessionId, updatedAt: Date.now(), content, summary: summary || undefined };
+  const preservedSummary = summary === undefined ? loadSessionSummary(sessionId) : summary;
+  const state: DurableSessionContext = { version: 2, sessionId, updatedAt: Date.now(), content, summary: preservedSummary || undefined };
   // A durable index rewrite must not erase the request size the next launch
   // continues from; take it from the caller, the live cache, or the file.
   const persistedUsage = usage || contextUsageBySession.get(sessionId) || readContextUsage(sessionContextPath(sessionId));
@@ -1972,6 +1977,7 @@ async function runNativeBotWork(botId: string, message: string, signal: AbortSig
   broadcastSessionEvent('session_changed', { sessionId: session.id, reason: 'created', session });
   runningSessionIds.add(session.id);
   let agent: AgentRuntime | null = null; let answer = '', thinking = '', failure = '';
+  let completed = false;
   const calls: NonNullable<ChatMessage['toolCalls']> = [];
   const stop = () => agent?.cancel();
   const deadline = setTimeout(stop, 10 * 60_000);
@@ -1989,13 +1995,21 @@ async function runNativeBotWork(botId: string, message: string, signal: AbortSig
       onToolInputDelta: () => {}, onToolCallComplete: (id, name, args) => { const call = calls.find(c => c.id === id); if (call) { call.name = name; call.args = args; } },
       onToolResult: (id, result) => { const call = calls.find(c => c.id === id); if (call) call.result = { output: String(result.output || ''), success: result.success, executionStatus: result.executionStatus, durationMs: result.durationMs }; },
       onUsage: usage => recordTokenUsage(profile, usage), onContext: () => {},
-      onError: error => { failure = error; }, onDone: () => {}, onCancelled: () => { failure = '执行已取消'; },
+      onError: error => { failure = error; }, onDone: reason => {
+        completed = reason === 'endTurn';
+        if (!completed) failure = `Bot 未正常完成（${reason}）`;
+      }, onCancelled: () => { failure = '执行已取消'; },
     } });
     if (signal.aborted) failure = '团队任务已取消';
-    await saveMessages(session.id, [prompt, { role: 'assistant', content: answer, thinking, toolCalls: calls,
-      timestamp: Date.now(), durationMs: Date.now() - now, status: failure ? 'interrupted' : undefined }]);
-    const updated = loadSessionStore(); const entry = updated.sessions.find(item => item.id === session.id);
-    if (entry) { entry.messageCount = 2; entry.updated = Date.now(); saveSessionStore(updated); }
+    if (!completed && !failure) failure = 'Bot 未返回有效完成状态';
+    await withSessionWrite(session.id, async () => {
+      if (!loadSessionStore().sessions.some(item => item.id === session.id)) return;
+      await saveMessages(session.id, [prompt, { role: 'assistant', content: answer, thinking, toolCalls: calls,
+        geminiHistory: agent?.getGeminiHistory(),
+        timestamp: Date.now(), durationMs: Date.now() - now, status: failure ? 'interrupted' : undefined }]);
+      const updated = loadSessionStore(); const entry = updated.sessions.find(item => item.id === session.id);
+      if (entry) { entry.messageCount = 2; entry.updated = Date.now(); saveSessionStore(updated); }
+    });
     broadcastSessionEvent('session_changed', { sessionId: session.id, reason: 'completed' });
     if (failure) throw new Error(failure);
     if (!answer.trim()) throw new Error('Bot 未返回可用结果');
@@ -2086,6 +2100,7 @@ async function saveSessionMessages(
     .map(file => ({ path: file.path, absolutePath: file.absolutePath, added: file.added, removed: file.removed }));
   const assistantMsg: ChatMessage = {
     role: 'assistant', content: assistantText, thinking: thinking || undefined, transcript,
+    geminiHistory: agentCache.get(sessionId)?.getGeminiHistory?.(),
     thinkingLevel: thinking ? normalizeThinkingLevel(thinkingLevel) : undefined,
     toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
     deliverables: deliverables.length > 0 ? deliverables : undefined,
@@ -2101,6 +2116,7 @@ async function saveSessionMessages(
   // unprompted pulse may have appended lines while this turn was streaming, and
   // saving the turn-start snapshot would erase them.
   await withSessionWrite(sessionId, async () => {
+    if (!loadSessionStore().sessions.some(session => session.id === sessionId)) return;
     const onDisk = loadMessages(sessionId);
     // An unreadable file reads back empty; building from the stale snapshot in
     // that case would be the only way to keep the history, and the guard below
@@ -2524,6 +2540,7 @@ async function generateNaturalMessage(sessionId: string): Promise<boolean> {
   // is up to a minute old by now; writing it back would erase whatever the chat
   // turn saved in the meantime.
   const saved = await withSessionWrite(sessionId, async () => {
+    if (!loadSessionStore().sessions.some(session => session.id === sessionId)) return false;
     const latest = loadMessages(sessionId);
     // An unreadable file reads as empty. Appending to that would replace the
     // whole conversation with this one line, so the write is skipped instead.
@@ -2731,6 +2748,7 @@ async function emitNaturalSegments(sessionId: string, fullText: string): Promise
     // Under the write lock, and from the file as it stands now: the turn that
     // produced this text may have been followed by another write.
     const saved = await withSessionWrite(sessionId, async () => {
+      if (!loadSessionStore().sessions.some(session => session.id === sessionId)) return false;
       const current = loadMessages(sessionId);
       const tail = current[current.length - 1];
       if (!tail || tail.role !== 'assistant' || tail.timestamp !== last.timestamp || tail.content !== last.content) return false;
@@ -2887,6 +2905,7 @@ function createServer(auth: LocalApiAuth): http.Server {
   const fileRouteContext: FileRouteContext = {
     workspaceDir: WORKSPACE_DIR,
     getProjectRoot,
+    authorizedProjectRoots: () => projectState.recent,
     sessionProjectRoots: () => loadSessionStore().sessions.map(session => {
       const root = normalizeSessionProject(session).projectRoot;
       if (!root) return null;
@@ -3183,6 +3202,29 @@ function createServer(auth: LocalApiAuth): http.Server {
         total: JOB_RETENTION_TOTAL,
       },
       cancelSession: (sessionId) => cancelSessionAgent(sessionId, false), clearRunningSession: (sessionId) => runningSessionIds.delete(sessionId),
+      finishParkedSession: async (sessionId) => {
+        if (runningSessionIds.has(sessionId)) return false;
+        return withSessionWrite(sessionId, async () => {
+          if (runningSessionIds.has(sessionId)) return false;
+          if (!loadSessionStore().sessions.some(session => session.id === sessionId)) return false;
+          const messages = loadMessages(sessionId);
+          let changed = false;
+          for (const message of messages) {
+            if (message.role === 'assistant' && ['paused', 'interrupted', 'running'].includes(message.status || '')) {
+              delete message.status;
+              if (message.transcript) message.transcript.status = 'cancelled';
+              changed = true;
+            }
+          }
+          if (changed) {
+            await saveMessages(sessionId, messages);
+            cancelLiveJobs(sessionId);
+            agentCache.delete(sessionId);
+            broadcastSessionEvent('session_changed', { sessionId, reason: 'turn_finished' });
+          }
+          return changed;
+        });
+      },
       isSessionRunning: (sessionId) => runningSessionIds.has(sessionId), cancelLiveJobs,
       getGoal: (sessionId) => goalStore.get(sessionId),
       clearGoal: (sessionId) => goalStore.clear(sessionId),
@@ -3497,7 +3539,9 @@ function createServer(auth: LocalApiAuth): http.Server {
         try {
           await undoFileChanges(changes, roots, message.fileUndo.paths, async file => {
             message.fileUndo!.paths.push(file); message.fileUndo!.timestamp = Date.now();
-            await saveMessages(sessionId, messages);
+            await withSessionWrite(sessionId, async () => {
+              if (loadSessionStore().sessions.some(session => session.id === sessionId)) await saveMessages(sessionId, messages);
+            });
           });
         } catch (error) {
           jsonReply(res, 409, { error: (error as Error).message, restoredPaths: message.fileUndo.paths }); return;
@@ -3580,19 +3624,28 @@ function createServer(auth: LocalApiAuth): http.Server {
         const store = loadSessionStore();
         const session = store.sessions.find((item) => item.id === target);
         if (!session) { jsonReply(res, 404, { error: '会话不存在。' }); return; }
-        const messages = loadMessages(target);
-        let hit = -1;
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          if (messages[i].role === 'assistant' && String(messages[i].content || '').trim() === text) { hit = i; break; }
-        }
-        if (hit < 0) { jsonReply(res, 404, { error: '这条消息已经不存在了。' }); return; }
-        messages.splice(hit, 1);
-        await saveMessages(target, messages);
-        session.messageCount = messages.length;
-        session.updated = Date.now();
-        saveSessionStore(store);
-        broadcastSessionEvent('session_changed', { sessionId: target, reason: 'message_deleted', index: hit });
-        jsonReply(res, 200, { ok: true, messageCount: messages.length });
+        await withSessionWrite(target, async () => {
+          if (!loadSessionStore().sessions.some(item => item.id === target)) {
+            jsonReply(res, 404, { error: '会话不存在。' }); return;
+          }
+          const messages = loadMessages(target);
+          let hit = -1;
+          for (let i = messages.length - 1; i >= 0; i -= 1) {
+            if (messages[i].role === 'assistant' && String(messages[i].content || '').trim() === text) { hit = i; break; }
+          }
+          if (hit < 0) { jsonReply(res, 404, { error: '这条消息已经不存在了。' }); return; }
+          messages.splice(hit, 1);
+          await saveMessages(target, messages);
+          const current = loadSessionStore();
+          const entry = current.sessions.find(item => item.id === target);
+          if (entry) {
+            entry.messageCount = messages.length;
+            entry.updated = Date.now();
+            saveSessionStore(current);
+          }
+          broadcastSessionEvent('session_changed', { sessionId: target, reason: 'message_deleted', index: hit });
+          jsonReply(res, 200, { ok: true, messageCount: messages.length });
+        });
         return;
       }
 
@@ -3733,8 +3786,12 @@ function createServer(auth: LocalApiAuth): http.Server {
       // /api/chat can persist that prompt exactly once when regenerating.
       if (req.method === 'POST' && url.pathname.endsWith('/reset')) {
         const sessionId = url.pathname.split('/').slice(-2, -1)[0] || '';
+        let reserved = false;
         try {
           const body = JSON.parse(await readBody(req));
+          if (runningSessionIds.has(sessionId) || agentCache.get(sessionId)?.hasBackgroundWork()) {
+            jsonReply(res, 409, { error: '请先结束当前会话及子代理任务，再重置分支。' }); return;
+          }
           let messageIndex = Number(body.messageIndex);
           const messages = loadMessages(sessionId);
           if (body.target) {
@@ -3768,11 +3825,13 @@ function createServer(auth: LocalApiAuth): http.Server {
           }
           const retainSelected = body.retainSelected !== false;
           const retained = messages.slice(0, messageIndex + (retainSelected ? 1 : 0));
+          runningSessionIds.add(sessionId); reserved = true;
           cancelSessionAgent(sessionId);
-          await saveMessages(sessionId, retained, { allowShrink: true });
-          // The conversation just got shorter; its measured size is stale.
-          clearSessionUsage(sessionId);
-          saveSessionContext(sessionId, retained);
+          await withSessionWrite(sessionId, async () => {
+            await saveMessages(sessionId, retained, { allowShrink: true });
+            clearSessionUsage(sessionId);
+            saveSessionContext(sessionId, retained, '');
+          });
           const store = loadSessionStore();
           const session = store.sessions.find((s) => s.id === sessionId);
           if (session) {
@@ -3786,7 +3845,7 @@ function createServer(auth: LocalApiAuth): http.Server {
             ...(body.returnSelected === true ? { selected: { content: source.content, attachments: source.attachments } } : {}) });
         } catch {
           jsonReply(res, 400, { error: '无效的重置请求' });
-        }
+        } finally { if (reserved) runningSessionIds.delete(sessionId); }
         return;
       }
 
@@ -3828,13 +3887,17 @@ function createServer(auth: LocalApiAuth): http.Server {
         }
         saveSessionStore(store);
         broadcastSessionEvent('session_changed', { sessionId: sid, reason: 'deleted' });
-        // Delete message file
-        const fp = path.join(SESSIONS_DIR, sid + '.json');
-        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch { /* ignore */ }
-        try {
-          const contextFp = sessionContextPath(sid);
-          if (fs.existsSync(contextFp)) fs.unlinkSync(contextFp);
-        } catch { /* ignore */ }
+        // Drain earlier writes. New checkpoints/terminal saves reject the deleted id.
+        await withSessionWrite(sid, async () => {
+          for (const file of [path.join(SESSIONS_DIR, sid + '.json'), sessionContextPath(sid)]) {
+            for (const target of [file, `${file}.bak`]) {
+              try { fs.unlinkSync(target); }
+              catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+            }
+          }
+          CHECKPOINTS.clear(sid);
+          clearSessionUsage(sid);
+        });
         jsonReply(res, 200, { ok: true, activeSessionId: store.activeSessionId });
         return;
       }
@@ -4023,9 +4086,8 @@ function createServer(auth: LocalApiAuth): http.Server {
         // Persist at request acceptance, not completion: a slower earlier
         // response must not overwrite a newer request's model choice.
         rememberRequestModelConfig(profile, botSession);
-        // Soft-cancel any in-flight turn but keep agent so multi-turn memory stays warm.
-        // If none exists (app restart / first message), create and hydrate from disk.
-        cancelSessionAgent(sessionId, false);
+        // The running-session fence above already excludes an old parent turn.
+        // Background children belong to the conversation, across parent turns.
         requestController = new AbortController(); chatTurnControllers.set(sessionId, requestController);
         let agent = agentCache.get(sessionId) || null;
         // 缓存里的实例必须和这次请求的模式一致。
@@ -4037,7 +4099,7 @@ function createServer(auth: LocalApiAuth): http.Server {
           agentCache.delete(sessionId);
           agent = null;
         }
-        const needHydrate = !agent || agent.getHistoryLength() === 0;
+        const needHydrate = parsed.continueTurn === true || !agent || agent.getHistoryLength() === 0;
         // 每一轮都走 getOrCreateAgent，不再「有实例就跳过」。
         //
         // 那条 if 是漏的：实例可能是在别处先建出来的（子代理查询、启动期预建、
@@ -4378,6 +4440,9 @@ ${recentMemories}
         // wrote the pre-generation snapshot with a hard-coded 200-message cap,
         // which truncated a long natural conversation the moment the user spoke.
         await withSessionWrite(sessionId, async () => {
+          if (requestController!.signal.aborted || !loadSessionStore().sessions.some(session => session.id === sessionId)) {
+            throw new Error('会话已结束或删除。');
+          }
           const onDisk = loadMessages(sessionId);
           const base = onDisk.length >= existingMessages.length ? onDisk : existingMessages;
           // 续跑时 userMsg 是磁盘上那条（plan.userMsg），已经在 base 里了。
@@ -4390,9 +4455,15 @@ ${recentMemories}
           const trimmedProvisional = provisional.length > limit ? provisional.slice(provisional.length - limit) : provisional;
           await saveMessages(sessionId, trimmedProvisional);
           if (sess) {
-            sess.messageCount = trimmedProvisional.length;
-            sess.updated = Date.now();
-            saveSessionStore(store);
+            const currentStore = loadSessionStore();
+            const current = currentStore.sessions.find(session => session.id === sessionId);
+            if (current) {
+              current.messageCount = trimmedProvisional.length;
+              current.updated = Date.now();
+              current.title = sess.title;
+              current.titleSource = sess.titleSource;
+              saveSessionStore(currentStore);
+            }
           }
         });
         broadcastSessionEvent('session_changed', {
@@ -4473,6 +4544,7 @@ ${recentMemories}
             content: assistantFullText,
             thinking: assistantThinkingText || undefined,
             transcript: transcriptRecorder.snapshot(),
+            geminiHistory: agent?.getGeminiHistory(),
             toolCalls: assistantToolCalls.length ? assistantToolCalls : undefined,
             usage: lastUsage,
             status,
@@ -4483,12 +4555,14 @@ ${recentMemories}
           // unprompted pulse appended while this turn was running, so it only
           // writes when nothing newer is on disk.
           save: (messages) => withSessionWrite(sessionId, async () => {
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) return;
             const onDisk = loadMessages(sessionId);
             if (onDisk.length > messages.length) return;
             const limit = messageLimitFor(sessionId);
             await saveMessages(sessionId, messages.length > limit ? messages.slice(messages.length - limit) : messages);
           }),
         });
+        await checkpoint.flush('running');
 
         // iOS: generateSessionTitleIfNeeded after each LLM stream completes
         const maybeAiTitle = async () => {
@@ -4529,6 +4603,7 @@ ${recentMemories}
             if (getThinkingLevel() !== 'off') {
               assistantThinkingText += String(t || '');
               transcriptRecorder.recordThinking(String(t || ''));
+              checkpoint.schedule();
               emitTurnEvent('thinking', { content: t });
             }
           },
@@ -4545,6 +4620,7 @@ ${recentMemories}
             transcriptRecorder.recordTool(id, name);
             if (!assistantToolCalls.some(call => call.id === id)) assistantToolCalls.push({ id, name, args: {} });
             emitTurnEvent('tool_start', { id, name });
+            checkpoint.schedule();
           },
           onToolInputDelta: (name, acc, id) => emitTurnEvent('tool_input', { id, name, args: acc }),
           onToolCallComplete: (id, name, args) => {
@@ -4555,6 +4631,7 @@ ${recentMemories}
             const job = createToolJob(sessionId, id, name, args);
             emitTurnEvent('tool_complete', { id, name, args });
             emitTurnEvent('job', job);
+            checkpoint.schedule();
           },
           onToolExecutionStart: (id) => {
             const job = updateJob(sessionId, id, (item) => { item.status = 'running'; item.startedAt = Date.now(); });
@@ -4645,9 +4722,10 @@ ${recentMemories}
             titleJob = maybeAiTitle().finally(() => { try { res.end(); } catch { /* */ } });
           },
           onDone: async (sr) => {
-            transcriptRecorder.finish('completed');
+            const completed = sr === 'endTurn';
+            transcriptRecorder.finish(completed ? 'completed' : 'failed');
             clearPermissionSubscription(sessionId);
-            const job = updateJobById(turnJob.id, (item) => { item.status = 'completed'; item.success = true; item.finishedAt = Date.now(); item.outputPreview = assistantFullText.replace(/\s+/g, ' ').slice(0, 320) || '模型已完成回复'; });
+            const job = updateJobById(turnJob.id, (item) => { item.status = completed ? 'completed' : 'failed'; item.success = completed; item.finishedAt = Date.now(); item.outputPreview = assistantFullText.replace(/\s+/g, ' ').slice(0, 320) || (completed ? '模型已完成回复' : `模型未正常完成（${sr}）`); });
             if (job) emitTurnEvent('job', job);
             await checkpoint.settle();
             await saveSessionMessages(sessionId, existingMessages, userMsg, assistantFullText, assistantToolCalls, lastUsage, assistantThinkingText, effectiveThinkingLevel, transcriptRecorder.snapshot(), chatTurnStartedAt, steeredMessages, agent ? agent.getGenerationMs() : 0, agent ? agent.getTimeToFirstTokenMs() : 0);
@@ -4661,7 +4739,7 @@ ${recentMemories}
             // Natural chat delivers the reply as several short bursts instead of
             // one block, so the stored conversation matches the rhythm the live
             // view showed.
-            if (botSession?.natural === true) {
+            if (completed && botSession?.natural === true) {
               void emitNaturalSegments(sessionId, assistantFullText);
               naturalChat.noteReplyFinished(sessionId);
             } else if (sr === 'endTurn') {
@@ -4729,7 +4807,7 @@ ${recentMemories}
           runningSessionIds.delete(sessionId); ownsSessionLock = false;
           finishPendingAgentInvalidation(sessionId);
           try {
-            if (runChanges.length) CHECKPOINTS.append(sessionId, message, runChanges);
+            if (runChanges.length && loadSessionStore().sessions.some(session => session.id === sessionId)) CHECKPOINTS.append(sessionId, message, runChanges);
           } catch { /* Checkpoint persistence must never change turn completion. */ }
         }
         clearPermissionSubscription(sessionId);
@@ -4900,6 +4978,12 @@ ${recentMemories}
             if (profile.accountId === undefined) profile.accountId = s.profiles[idx].accountId;
             if (profile.accountName === undefined) profile.accountName = s.profiles[idx].accountName;
             if (profile.mixrouterProviderId === undefined) profile.mixrouterProviderId = s.profiles[idx].mixrouterProviderId;
+            const sameModel = profile.provider === s.profiles[idx].provider && profile.model === s.profiles[idx].model;
+            if (sameModel) {
+              for (const field of ['contextWindow', 'maxOutputTokens', 'contextCompactionLimit'] as const) {
+                if (!Object.prototype.hasOwnProperty.call(JSON.parse(body), field)) profile[field] = s.profiles[idx][field];
+              }
+            }
             s.profiles[idx] = profile;
           }
           else s.profiles.push(profile);

@@ -54,6 +54,8 @@ export interface AgentMessage {
   reasoningContent?: string;
   /** Signed Anthropic thinking blocks, retained only in the in-memory message loop. */
   thinkingBlocks?: Array<{ type: 'thinking'; thinking: string; signature: string } | { type: 'redacted_thinking'; data: string }>;
+  /** Ordered Gemini wire parts, including opaque thoughtSignature metadata for replay. */
+  geminiParts?: Record<string, unknown>[];
 }
 
 export type AgentStopReason = 'endTurn' | 'toolUse' | 'maxTokens' | 'refusal';
@@ -68,6 +70,7 @@ export type AgentStreamEvent =
   | { type: 'thinkingDelta'; text: string }
   | { type: 'reasoningContent'; content: string }
   | { type: 'thinkingBlockComplete'; block: { type: 'thinking'; thinking: string; signature: string } | { type: 'redacted_thinking'; data: string } }
+  | { type: 'geminiPart'; part: Record<string, unknown> }
   | { type: 'usage'; usage: LLMUsage }
   | { type: 'done'; stopReason: AgentStopReason };
 

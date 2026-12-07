@@ -31,6 +31,7 @@ export interface RuntimeRoutesContext {
   jobsRetention: { days: number; perSession: number; total: number };
   readTraces(sessionId: string, limit: number): unknown[];
   cancelSession(sessionId: string): void;
+  finishParkedSession?(sessionId: string): Promise<boolean>;
   clearRunningSession(sessionId: string): void;
   /** Includes initialization/persistence outside AgentRuntime.run(). */
   isSessionRunning?(sessionId: string): boolean;
@@ -213,7 +214,9 @@ export async function handleRuntimeRoute(req: http.IncomingMessage, res: http.Se
       context.cancelLiveJobs(sessionId, false);
     }
     const agent = sessionId ? context.agents?.get(sessionId) : undefined;
-    jsonReply(res, 200, { ok: true, sessionId, settled: !(context.isSessionRunning?.(sessionId) ?? agent?.isRunning() ?? false), status: (agent?.getState() as { status?: string } | undefined)?.status || 'idle' });
+    const settled = !(context.isSessionRunning?.(sessionId) ?? agent?.isRunning() ?? false);
+    const finished = settled && sessionId ? await context.finishParkedSession?.(sessionId) : false;
+    jsonReply(res, 200, { ok: true, sessionId, settled, status: finished ? 'cancelled' : (agent?.getState() as { status?: string } | undefined)?.status || 'idle' });
     return true;
   }
   return false;

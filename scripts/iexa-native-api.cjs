@@ -131,7 +131,17 @@ class IexaNativeApi {
         let data;
         try { data = JSON.parse(block.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')); }
         catch { throw new DeliveryError('DELIVERY_UNKNOWN', 'Invalid terminal event', response.status, messageId); }
-        if (['error', 'cancelled', 'canceled'].includes(data.stopReason)) throw new DeliveryError('TURN_FAILED', 'Recipient turn did not complete successfully', response.status, messageId);
+        if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.stopReason !== 'string') {
+          throw new DeliveryError('DELIVERY_UNKNOWN', 'Terminal event has no valid stopReason; inspect the exact session before retry', response.status, messageId);
+        }
+        // end_turn is the legacy spelling used by older local API versions.
+        if (!['endTurn', 'end_turn'].includes(data.stopReason)) {
+          const knownFailure = ['maxTokens', 'refusal', 'toolUse', 'error', 'cancelled', 'canceled'].includes(data.stopReason);
+          const error = new DeliveryError(knownFailure ? 'TURN_FAILED' : 'DELIVERY_UNKNOWN',
+            knownFailure ? `Recipient turn did not complete successfully (${data.stopReason})` : 'Unrecognized terminal stopReason; inspect the exact session before retry', response.status, messageId);
+          if (knownFailure) error.stopReason = data.stopReason;
+          throw error;
+        }
         terminal = true;
       }
     }
@@ -152,7 +162,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 if (require.main === module) main().then(value => console.log(JSON.stringify(value, null, 2))).catch(error => {
   console.error(JSON.stringify({ ok: false, code: error.code || 'ERROR', message: error instanceof DeliveryError ? error.message : 'Adapter failed',
-    ...(error.status ? { status: error.status } : {}), ...(error.messageId ? { messageId: error.messageId } : {}) }));
+    ...(error.status ? { status: error.status } : {}), ...(error.messageId ? { messageId: error.messageId } : {}), ...(error.stopReason ? { stopReason: error.stopReason } : {}) }));
   process.exitCode = 1;
 });
 module.exports = { IexaNativeApi, DeliveryError };

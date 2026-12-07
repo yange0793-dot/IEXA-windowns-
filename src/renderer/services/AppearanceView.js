@@ -153,8 +153,18 @@
     if (savedTimer) clearTimeout(savedTimer);
     savedTimer = setTimeout(() => {
       pill.classList.remove('is-visible');
-      setTimeout(() => { pill.hidden = true; }, 220);
+      savedTimer = setTimeout(() => { pill.hidden = true; savedTimer = null; }, 220);
     }, 1400);
+  }
+
+  function showSaveError(message) {
+    if (savedTimer) clearTimeout(savedTimer);
+    savedTimer = null;
+    const pill = $('appearanceSaved');
+    if (!pill) return;
+    pill.textContent = message;
+    pill.hidden = false;
+    pill.classList.add('is-visible');
   }
 
   function bindColor(colorId, hexId, field) {
@@ -225,5 +235,5 @@
     sync();
   }
 
-  window.IexaAppearanceView = { init, sync, flashSaved };
+  window.IexaAppearanceView = { init, sync, flashSaved, showSaveError };
 })();

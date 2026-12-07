@@ -700,20 +700,36 @@ ipcMain.handle('iexa:run-file', async (_evt, targetPath) => {
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return { ok: false, error: '文件不存在' };
     const ext = path.extname(abs).toLowerCase();
     if (!RUNNABLE_EXTENSIONS.has(ext)) return { ok: false, error: '该类型不支持直接运行' };
-    let command = abs;
-    let args = [];
-    if (ext === '.ps1') { command = 'powershell.exe'; args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', abs]; }
-    else if (ext === '.py') { command = 'python'; args = [abs]; }
-    else if (ext === '.js') { command = 'node'; args = [abs]; }
-    else if (ext === '.sh') { command = 'bash'; args = [abs]; }
-    const child = spawn(command, args, {
-      cwd: path.dirname(abs),
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-    });
-    child.unref();
-    return { ok: true, path: abs, pid: child.pid || null };
+    const windows = process.platform === 'win32';
+    if (!windows && ['.bat', '.cmd', '.exe', '.vbs'].includes(ext)) {
+      return { ok: false, error: '当前平台不支持运行该文件类型' };
+    }
+    let commands = [[abs]];
+    if (ext === '.ps1') commands = [[windows ? 'powershell.exe' : 'pwsh', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', abs]];
+    else if (ext === '.py') commands = windows
+      ? [['py', '-3', abs], ['python', abs], ['python3', abs]]
+      : [['python3', abs], ['python', abs]];
+    else if (ext === '.js') commands = [['node', abs]];
+    else if (ext === '.sh') commands = [['bash', abs]];
+    for (let index = 0; index < commands.length; index++) {
+      const [command, ...args] = commands[index];
+      try {
+        const child = spawn(command, args, {
+          cwd: path.dirname(abs),
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        await new Promise((resolve, reject) => {
+          child.once('error', reject);
+          child.once('spawn', resolve);
+        });
+        child.unref();
+        return { ok: true, path: abs, pid: child.pid || null };
+      } catch (error) {
+        if (error.code !== 'ENOENT' || index === commands.length - 1) throw error;
+      }
+    }
   } catch (e) {
     return { ok: false, error: e.message || '运行失败' };
   }

@@ -1284,7 +1284,17 @@ chatInput.addEventListener('keydown', (e) => {
   if (!SpeechRecognition) { voiceBtn?.setAttribute('hidden', ''); return; }
   recognition = new SpeechRecognition(); recognition.continuous = true; recognition.interimResults = true; recognition.lang = navigator.language?.toLowerCase().startsWith('zh') ? 'zh-CN' : (navigator.language || 'en-US');
   recognition.onstart = () => { clearTimeout(stopTimer); if (voiceState !== 'starting') { recognition.abort(); return; } voiceState = 'listening'; baseText = chatInput.value.trimEnd(); interimText = ''; setVoiceState('listening', '正在聆听，点击停止'); chatInput.classList.add('is-voice-live'); chatInput.focus(); };
-  recognition.onresult = event => { let finalText = '', liveText = ''; for (let i = event.resultIndex; i < event.results.length; i++) { const text = event.results[i][0].transcript; if (event.results[i].isFinal) finalText += text; else liveText += text; } if (finalText) baseText = `${baseText}${baseText ? ' ' : ''}${finalText}`; interimText = liveText; internalUpdate = true; chatInput.value = `${baseText}${interimText ? `${baseText ? ' ' : ''}${interimText}` : ''}`; chatInput.dispatchEvent(new Event('input', { bubbles: true })); internalUpdate = false; };
+  recognition.onresult = event => { if (voiceState !== 'listening' && voiceState !== 'stopping') return; let finalText = '', liveText = ''; for (let i = event.resultIndex; i < event.results.length; i++) { const text = event.results[i][0].transcript; if (event.results[i].isFinal) finalText += text; else liveText += text; } if (finalText) baseText = `${baseText}${baseText ? ' ' : ''}${finalText}`; interimText = liveText; internalUpdate = true; chatInput.value = `${baseText}${interimText ? `${baseText ? ' ' : ''}${interimText}` : ''}`; chatInput.dispatchEvent(new Event('input', { bubbles: true })); internalUpdate = false; };
+  chatInput.addEventListener('input', () => {
+    if (internalUpdate || !['starting', 'listening', 'stopping'].includes(voiceState)) return;
+    ++startSequence;
+    baseText = chatInput.value;
+    interimText = '';
+    clearTimeout(stopTimer);
+    setVoiceState('idle', '语音输入已停止');
+    chatInput.classList.remove('is-voice-live');
+    try { recognition.abort(); } catch { /* already ended */ }
+  });
   recognition.onerror = event => { clearTimeout(stopTimer); const intentional = voiceState === 'stopping' || event.error === 'aborted'; voiceState = 'idle'; chatInput.classList.remove('is-voice-live'); if (!intentional) { setVoiceState('error', event.error === 'not-allowed' ? IexaI18n.t('voice.denied') : IexaI18n.t('voice.failed', { error: event.error })); setStatusText(event.error === 'not-allowed' ? IexaI18n.t('voice.deniedHint') : IexaI18n.t('voice.failed', { error: event.error })); } else setVoiceState('idle', IexaI18n.t('voice.input')); };
   recognition.onend = () => { clearTimeout(stopTimer); const wasStopping = voiceState === 'stopping'; interimText = ''; chatInput.classList.remove('is-voice-live'); if (voiceState === 'error') return; setVoiceState('idle', wasStopping ? '语音输入已停止' : '语音输入'); };
   voiceBtn?.addEventListener('click', async event => {
@@ -1313,11 +1323,21 @@ chatInput.addEventListener('keydown', (e) => {
 
 sendBtn.addEventListener('click', sendMessage);
 const followUpModeSelect = document.getElementById('followUpModeSelect');
+function refreshFollowUpCapability() {
+  const canSteer = document.body.dataset.mobileClient !== 'paired' || document.body.dataset.mobileCapability === 'full';
+  const option = followUpModeSelect?.querySelector('option[value="steer"]');
+  if (option) option.disabled = !canSteer;
+  if (!canSteer && followUpMode === 'steer') followUpMode = 'queue';
+  if (followUpModeSelect) followUpModeSelect.value = followUpMode;
+  return canSteer;
+}
+window.refreshFollowUpCapability = refreshFollowUpCapability;
 if (followUpModeSelect) {
   followUpModeSelect.value = followUpMode;
   followUpModeSelect.addEventListener('change', () => {
     const next = followUpModeSelect.value;
     followUpMode = FOLLOW_UP_MODES.includes(next) ? next : 'interrupt';
+    refreshFollowUpCapability();
     localStorage.setItem(FOLLOW_UP_MODE_KEY, followUpMode);
     updateComposerForQueue();
   });
@@ -1701,12 +1721,23 @@ function withdrawQueuedMessage(queueId) {
   console.log('[Queue] withdrew', queueId, 'size=', promptQueue.length);
 }
 window.withdrawQueuedMessage = withdrawQueuedMessage;
+window.editQueuedMessage = queueId => {
+  const item = promptQueue.find(entry => entry.id === queueId);
+  if (!item) return;
+  chatInput.value = String(item.text || item.displayText || '');
+  pendingAttachments = cloneAttachments(item.attachments || []);
+  renderAttachPreview();
+  chatInput.dispatchEvent(new Event('input', { bubbles: true }));
+  chatInput.focus();
+  withdrawQueuedMessage(queueId);
+};
 
 /**
  * Insert a prompt into the running turn without cancelling it. The server
  * commits it at the next model step, so completed tool work is preserved.
  */
 async function steerPrompt() {
+  if (!refreshFollowUpCapability()) return;
   const message = chatInput.value.trim();
   const attachments = cloneAttachments(pendingAttachments);
   if ((!message && attachments.length === 0) || !isProcessing || !currentSessionId) return;
@@ -3080,12 +3111,17 @@ function scheduleAppearanceSave() {
     appearanceSaveTimer = null;
     try {
       const snapshot = currentAppearance();
-      await fetch(`${API_BASE}/api/appearance`, {
+      const response = await fetch(`${API_BASE}/api/appearance`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(snapshot),
       });
+      if (!response.ok) throw new Error('外观设置保存失败');
       try { localStorage.setItem('iexa-skin', JSON.stringify(window.IexaSkins?.snapshot() || {})); } catch { /* quota */ }
+      const status = document.getElementById('appearanceSaved');
+      if (status) status.textContent = IexaI18n.t('ui.265');
       window.IexaAppearanceView?.flashSaved?.();
-    } catch { /* localStorage remains the browser fallback */ }
+    } catch (error) {
+      window.IexaAppearanceView?.showSaveError?.(error.message || '外观设置保存失败');
+    }
   }, 180);
 }
 

@@ -48,11 +48,14 @@ export function validateMcpArguments(value: unknown, schema: unknown, location =
   if (Array.isArray(value) && rule.items) value.forEach((item, index) => validateMcpArguments(item, rule.items, `${location}[${index}]`, depth + 1, state));
 }
 
-/** Minimal MCP client supporting stdio JSON-RPC and JSON-over-HTTP servers. */
+/** Minimal MCP client supporting stdio and JSON/SSE HTTP JSON-RPC servers. */
 export class McpManager {
   private readonly configs = new Map<string, McpServerConfig>();
   private readonly state = new Map<string, Omit<McpServerInfo, keyof McpServerConfig>>();
   private readonly connections = new Map<string, StdioConnection>();
+  private readonly httpRequests = new Map<string, Set<http.ClientRequest>>();
+  private readonly httpSessions = new Map<string, { id?: string; protocolVersion?: string }>();
+  private nextHttpId = 1;
 
   constructor(private readonly configFile: string) { this.load(); }
 
@@ -105,6 +108,8 @@ export class McpManager {
   }
 
   disconnect(id: string): McpServerInfo {
+    for (const request of this.httpRequests.get(id) || []) request.destroy(new Error('MCP 连接已断开。'));
+    this.httpSessions.delete(id);
     const connection = this.connections.get(id);
     if (connection) {
       for (const pending of connection.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error('MCP 连接已断开。')); }
@@ -227,32 +232,94 @@ export class McpManager {
     if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('MCP request cancelled.'));
     return new Promise((resolve, reject) => {
       const url = new URL(config.url!);
-      const payload = JSON.stringify(notification ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id: 1, method, params });
+      const id = notification ? undefined : this.nextHttpId++;
+      const payload = JSON.stringify({ jsonrpc: '2.0', ...(id === undefined ? {} : { id }), method, params });
       const client = url.protocol === 'https:' ? https : http;
-      const request = client.request(url, { method: 'POST', headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } }, (response) => {
-        let body = ''; let bodyBytes = 0; let oversized = false;
-        response.setEncoding('utf8'); response.on('data', (chunk) => {
-          if (oversized) return;
+      const session = this.httpSessions.get(config.id);
+      let settled = false;
+      let responseStream: http.IncomingMessage | undefined;
+      const finish = (error?: Error, value?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        const active = this.httpRequests.get(config.id);
+        active?.delete(request);
+        if (!active?.size) this.httpRequests.delete(config.id);
+        if (error) reject(error); else resolve(value);
+        responseStream?.destroy();
+      };
+      const request = client.request(url, { method: 'POST', headers: {
+        Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+        ...(session?.id ? { 'Mcp-Session-Id': session.id } : {}),
+        ...(session?.protocolVersion ? { 'MCP-Protocol-Version': session.protocolVersion } : {}),
+      } }, (response) => {
+        responseStream = response;
+        const sessionId = response.headers?.['mcp-session-id'];
+        const isSSE = String(response.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase() === 'text/event-stream';
+        let body = '', line = '', data: string[] = [];
+        let bodyBytes = 0, skipLF = false;
+        const decoder = new StringDecoder('utf8');
+        const acceptMessage = (text: string) => {
+          let parsed: any;
+          try { parsed = JSON.parse(text); }
+          catch { finish(new Error('HTTP MCP 返回了非 JSON 响应。')); return; }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.jsonrpc !== '2.0') {
+            finish(new Error('Invalid HTTP MCP JSON-RPC response.')); return;
+          }
+          if (parsed.id !== id) {
+            if (!isSSE) finish(new Error('HTTP MCP response ID did not match the request.'));
+            return; // SSE may carry notifications and responses for other requests.
+          }
+          if (parsed.error) { finish(new Error(typeof parsed.error.message === 'string' ? parsed.error.message : 'MCP 请求失败')); return; }
+          if (!Object.prototype.hasOwnProperty.call(parsed, 'result')) { finish(new Error('HTTP MCP response has no result.')); return; }
+          if (method === 'initialize') this.httpSessions.set(config.id, {
+            ...(typeof sessionId === 'string' ? { id: sessionId } : {}),
+            ...(typeof parsed.result?.protocolVersion === 'string' ? { protocolVersion: parsed.result.protocolVersion } : {}),
+          });
+          finish(undefined, parsed.result);
+        };
+        const consumeLine = () => {
+          if (!line) {
+            if (data.length) { const text = data.join('\n'); data = []; acceptMessage(text); }
+          } else if (line === 'data') data.push('');
+          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+          line = '';
+        };
+        const consume = (text: string) => {
+          if (!isSSE) { body += text; return; }
+          for (const char of text) {
+            if (settled) break;
+            if (char === '\n' && skipLF) { skipLF = false; continue; }
+            skipLF = char === '\r';
+            if (char === '\r' || char === '\n') consumeLine(); else line += char;
+          }
+        };
+        response.on('error', error => finish(error));
+        response.on('aborted', () => finish(new Error('HTTP MCP response was interrupted.')));
+        response.on('close', () => { if (!settled) finish(new Error('HTTP MCP response closed before a matching result.')); });
+        if (response.statusCode && response.statusCode >= 400) { finish(new Error(`HTTP ${response.statusCode}`)); return; }
+        if (notification) { finish(undefined, {}); return; }
+        response.on('data', (chunk: Buffer) => {
+          if (settled) return;
           bodyBytes += Buffer.byteLength(chunk);
-          if (bodyBytes > 8 * 1024 * 1024) { oversized = true; response.destroy(new Error('MCP HTTP response exceeds 8 MB')); return; }
-          body += chunk;
+          if (bodyBytes > 8 * 1024 * 1024) { finish(new Error('MCP HTTP response exceeds 8 MB')); return; }
+          consume(typeof chunk === 'string' ? chunk : decoder.write(chunk));
         });
-        response.on('error', reject);
         response.on('end', () => {
-          if (oversized) return;
-          if (response.statusCode && response.statusCode >= 400) { reject(new Error(`HTTP ${response.statusCode}: ${body.slice(0, 300)}`)); return; }
-          if (notification || !body.trim()) { resolve({}); return; }
-          try {
-            const parsed = JSON.parse(body) as { result?: unknown; error?: { message?: string } };
-            if (parsed.error) reject(new Error(parsed.error.message || 'MCP 请求失败')); else resolve(parsed.result);
-          } catch { reject(new Error('HTTP MCP 返回了非 JSON 响应。')); }
+          if (settled) return;
+          consume(decoder.end());
+          if (isSSE) finish(new Error('HTTP MCP stream ended without a matching result.'));
+          else acceptMessage(body);
         });
       });
-      const cleanup = () => signal?.removeEventListener('abort', abort);
-      const abort = () => request.destroy(signal?.reason instanceof Error ? signal.reason : new Error('MCP request cancelled.'));
+      const active = this.httpRequests.get(config.id) || new Set<http.ClientRequest>();
+      active.add(request); this.httpRequests.set(config.id, active);
+      const abort = () => { const error = signal?.reason instanceof Error ? signal.reason : new Error('MCP request cancelled.'); finish(error); request.destroy(error); };
+      const timer = setTimeout(() => { const error = new Error(`MCP 请求超时：${method}`); finish(error); request.destroy(error); }, 20_000);
       signal?.addEventListener('abort', abort, { once: true });
-      request.setTimeout(20_000, () => request.destroy(new Error(`MCP 请求超时：${method}`)));
-      request.on('error', (error) => { cleanup(); reject(error); }); request.on('close', cleanup); request.end(payload);
+      request.on('error', (error) => finish(error));
+      if (signal?.aborted) abort(); else request.end(payload);
     });
   }
 

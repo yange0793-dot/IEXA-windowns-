@@ -6,7 +6,7 @@
 //   - skips dependency/build output directories
 //   - honours the workspace-root .gitignore (basic patterns, no nested files)
 //   - bounds files (5000), directories (5000), entries (50000), depth (64)
-//   - bounds per-file size (1 MiB) and rejects binary content (NUL probe)
+//   - bounds per-file size (1 MiB) and uses file_read's text encoding detection
 //   - stops as soon as the caller's result limit is reached
 // =============================================================================
 
@@ -16,6 +16,7 @@ import * as path from 'path';
 import { isMainThread, Worker } from 'worker_threads';
 import { ToolExecutionResult } from '../providers/types';
 import { PathPolicy, PathSandbox } from '../security/PathSandbox';
+import { decodeText } from './ToolExecutors';
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_FILES = 5000;
@@ -25,7 +26,6 @@ const MAX_DEPTH = 64;
 const MAX_GREP_RESULTS = 500;
 const MAX_GLOB_RESULTS = 1000;
 const CONCURRENCY = 8;
-const BINARY_PROBE = 8192;
 const SEARCH_TIMEOUT_MS = 120_000;
 
 const SKIP_DIRECTORIES = new Set([
@@ -149,7 +149,7 @@ export async function loadGitignore(root: string, policy?: PathPolicy): Promise<
     const file = path.join(root, '.gitignore');
     const stat = await fs.lstat(file);
     if (!stat.isFile() || stat.isSymbolicLink()) return () => false;
-    if (policy) await new PathSandbox().resolve(file, policy);
+    if (policy) await new PathSandbox().resolve(file, { ...policy, writable: false });
     text = await fs.readFile(file, 'utf8');
   }
   catch { return () => false; }
@@ -237,7 +237,7 @@ async function* walkFiles(searchRoot: string, base: string, policy: PathPolicy, 
   }
 }
 
-/** Read a regular file as UTF-8 text, rejecting binaries, links and oversized files. */
+/** Read bounded text with the same UTF-8/UTF-16/GB18030 decoding as file tools. */
 async function readTextFile(absolute: string, policy: PathPolicy): Promise<string | undefined> {
   try {
     const before = await fs.lstat(absolute);
@@ -257,8 +257,7 @@ async function readTextFile(absolute: string, policy: PathPolicy): Promise<strin
         length += bytesRead;
       }
       const content = buffer.subarray(0, length);
-      if (content.subarray(0, Math.min(length, BINARY_PROBE)).includes(0)) return undefined;
-      return content.toString('utf8');
+      return decodeText(content)?.text;
     } finally { await handle.close(); }
   } catch { return undefined; }
 }
@@ -312,7 +311,7 @@ export class SearchTools {
   }
 
   private async resolveRoot(input: string | undefined, workspaceDir: string, policy: Omit<PathPolicy, 'workspaceDir'>): Promise<string> {
-    const resolved = await this.sandbox.resolve(input && input.trim() ? input : '.', { ...policy, workspaceDir });
+    const resolved = await this.sandbox.resolve(input && input.trim() ? input : '.', { ...policy, workspaceDir, writable: false });
     return resolved.path;
   }
 
@@ -357,7 +356,7 @@ export class SearchTools {
     let skippedBinary = 0;
     let truncated = false;
     const state: WalkState = { reasons: new Set() };
-    const pathPolicy: PathPolicy = { ...policy, workspaceDir };
+    const pathPolicy: PathPolicy = { ...policy, workspaceDir, writable: false };
 
     const consider = async (absolute: string, relative: string): Promise<void> => {
       if (matches.length >= limit) { truncated = true; return; }
@@ -400,7 +399,7 @@ export class SearchTools {
     if (truncated) state.reasons.add('result_limit');
 
     if (!matches.length) {
-      return { output: `No matches for ${fixed ? 'text' : 'pattern'} ${JSON.stringify(pattern)} (${scanned} files scanned).${truncationNotice('grep', state)}`, success: true, metadata: searchMetadata(state) };
+      return { output: `No matches for ${fixed ? 'text' : 'pattern'} ${JSON.stringify(pattern)} (${scanned} files scanned${skippedBinary ? `, ${skippedBinary} binary/oversized skipped` : ''}).${truncationNotice('grep', state)}`, success: true, metadata: { ...searchMetadata(state), skippedFiles: skippedBinary } };
     }
 
     matches.sort((a, b) => a.relative.localeCompare(b.relative) || a.line - b.line);
@@ -415,7 +414,7 @@ export class SearchTools {
     }
     if (truncated) lines.push(`[grep: stopped at ${matches.length} matches; narrow pattern or path for the rest]`);
     lines.push(`[grep: ${matches.length} match(es) in ${scanned} file(s), ${Date.now() - startedAt}ms${skippedBinary ? `, ${skippedBinary} binary/oversized skipped` : ''}]`);
-    return { output: lines.join('\n') + truncationNotice('grep', state), success: true, metadata: searchMetadata(state) };
+    return { output: lines.join('\n') + truncationNotice('grep', state), success: true, metadata: { ...searchMetadata(state), skippedFiles: skippedBinary } };
   }
 
   async glob(args: Record<string, unknown>, workspaceDir: string, policy: Omit<PathPolicy, 'workspaceDir'>, signal?: AbortSignal): Promise<ToolExecutionResult> {
@@ -441,7 +440,7 @@ export class SearchTools {
     let scanned = 0;
     let truncated = false;
     const state: WalkState = { reasons: new Set() };
-    const pathPolicy: PathPolicy = { ...policy, workspaceDir };
+    const pathPolicy: PathPolicy = { ...policy, workspaceDir, writable: false };
 
     if (targetIsFile) {
       const singleRelative = path.relative(base, root).split(path.sep).join('/') || path.basename(root);

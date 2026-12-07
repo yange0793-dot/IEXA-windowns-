@@ -291,12 +291,17 @@ export async function handleTtsRoute(
       for (let index = 0; index < missing.length; index += PARALLEL_CHUNKS) {
         const batch = missing.slice(index, index + PARALLEL_CHUNKS);
         await Promise.all(batch.map(async (segment) => {
-          const textFile = path.join(cacheDir, `${path.basename(segment.file, '.mp3')}.txt`);
-          fs.writeFileSync(textFile, segment.text, 'utf8');
+          const temporary = `${segment.file}.${crypto.randomUUID()}`;
+          const textFile = `${temporary}.txt`;
+          const outFile = `${temporary}.tmp`;
           try {
-            await synthesize(textFile, segment.file, voice, DEFAULT_RATE, readiness.python, readiness.args);
+            fs.writeFileSync(textFile, segment.text, 'utf8');
+            await synthesize(textFile, outFile, voice, DEFAULT_RATE, readiness.python, readiness.args);
+            fs.renameSync(outFile, segment.file);
           } finally {
-            try { fs.unlinkSync(textFile); } catch { /* already removed */ }
+            for (const file of [textFile, outFile]) {
+              try { fs.unlinkSync(file); } catch { /* already removed */ }
+            }
           }
         }));
       }

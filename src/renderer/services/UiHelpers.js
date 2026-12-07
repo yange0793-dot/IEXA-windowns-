@@ -516,7 +516,7 @@ async function refreshCurrentSessionHistory(sessionId) {
 }
 
 async function retryAssistantMessage(messageEl, button) {
-  if (!messageEl || !button || isProcessing || !currentSessionId) return;
+  if (!messageEl || !button || button.disabled || isProcessing || !currentSessionId || currentSessionId !== visibleSessionId) return;
   const userEl = precedingUserMessage(messageEl);
   const messageIndex = Number(userEl && userEl.dataset.messageIndex);
   if (!Number.isInteger(messageIndex) || messageIndex < 0) {
@@ -525,13 +525,17 @@ async function retryAssistantMessage(messageEl, button) {
   }
 
   const sessionId = currentSessionId;
+  let viewEpoch = sessionViewEpoch;
+  const isCurrentRetry = () => currentSessionId === sessionId && visibleSessionId === sessionId && sessionViewEpoch === viewEpoch && !isProcessing;
   button.disabled = true;
   button.classList.add('is-retrying');
   button.title = IexaI18n.t('msg.regenerating');
   button.setAttribute('aria-label', IexaI18n.t('msg.regenerating'));
   try {
     const sessionResponse = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (!isCurrentRetry()) return;
     const sessionData = await sessionResponse.json().catch(() => ({}));
+    if (!isCurrentRetry()) return;
     if (!sessionResponse.ok) throw new Error(sessionData.error || IexaI18n.t('msg.loadSessionFailed'));
     const source = Array.isArray(sessionData.messages) ? sessionData.messages[messageIndex] : null;
     if (!source || source.role !== 'user') throw new Error(IexaI18n.t('msg.noPromptForReplyBare'));
@@ -544,16 +548,22 @@ async function retryAssistantMessage(messageEl, button) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ messageIndex, retainSelected: false }),
     });
+    if (!isCurrentRetry()) return;
     const resetData = await resetResponse.json().catch(() => ({}));
+    if (!isCurrentRetry()) return;
     if (!resetResponse.ok) throw new Error(resetData.error || IexaI18n.t('msg.resetBeforeRetryFailed'));
 
-    await reloadSessionView(sessionId);
+    const reloading = reloadSessionView(sessionId);
+    // The reload starts a new view synchronously; later switches cancel retry.
+    viewEpoch = sessionViewEpoch;
+    await reloading;
+    if (!isCurrentRetry()) return;
     window.dismissWelcome?.();
     addMessage('user', displayText, attachments, { timestamp: Date.now() });
     suppressQueueDrain = false;
     await runChatTurn(prompt || displayText, displayText, attachments, { fromRetry: true });
   } catch (err) {
-    if (currentSessionId === sessionId) addError(err.message || IexaI18n.t('msg.regenerateFailed'));
+    if (isCurrentRetry()) addError(err.message || IexaI18n.t('msg.regenerateFailed'));
   } finally {
     if (button.isConnected) {
       button.disabled = false;

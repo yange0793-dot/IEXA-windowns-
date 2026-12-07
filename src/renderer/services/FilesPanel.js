@@ -100,12 +100,13 @@ function renderGitStatus(data) {
   if (Number.isFinite(data.ahead) && data.ahead) counts.push(gitArrow('arrow-up', data.ahead));
   if (Number.isFinite(data.behind) && data.behind) counts.push(gitArrow('arrow-down', data.behind));
   const fileHtml = files.length ? files.map((file) => {
-    const staged = file.index && file.index !== ' ';
+    const untracked = file.index === '?' && file.workTree === '?';
+    const staged = file.index && file.index !== ' ' && file.index !== '?';
     const working = file.workTree && file.workTree !== ' ';
-    const label = `${staged ? file.index : ' '}${working ? file.workTree : ' '}`.trim() || '??';
+    const label = untracked ? '??' : `${staged ? file.index : ' '}${working ? file.workTree : ' '}`.trim() || '??';
     const action = `${staged
       ? '<button type="button" class="git-file-action" data-git-action="unstage">' + IexaI18n.t('git.unstage') + '</button>'
-      : '<button type="button" class="git-file-action" data-git-action="stage">' + IexaI18n.t('git.stage') + '</button>'}${working ? '<button type="button" class="git-file-action git-file-restore" data-git-action="restore">' + IexaI18n.t('git.restore') + '</button>' : ''}`;
+      : '<button type="button" class="git-file-action" data-git-action="stage">' + IexaI18n.t('git.stage') + '</button>'}${working && !untracked ? '<button type="button" class="git-file-action git-file-restore" data-git-action="restore">' + IexaI18n.t('git.restore') + '</button>' : ''}`;
     return `<div class="git-file" data-path="${escapeHtml(file.path)}" data-staged="${staged && !working ? '1' : '0'}">
       <span class="git-file-status${staged ? ' is-staged' : ''}">${escapeHtml(label)}</span>
       <span class="git-file-path" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>

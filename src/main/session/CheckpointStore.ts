@@ -138,18 +138,22 @@ export class CheckpointStore {
     const index = records.findIndex((record) => record.id === checkpointId);
     if (index < 0) throw new Error('检查点不存在或已被清理。');
 
-    const restored = new Set<string>();
-    for (let cursor = records.length - 1; cursor > index; cursor--) {
-      try {
-        const files = await undoFileChanges(records[cursor].changes, roots);
-        for (const file of files) restored.add(file);
-      } catch (error) {
-        throw new Error(`回退失败（${records[cursor].label}）：${(error as Error).message}`);
-      }
-    }
+    const changes = records.slice(index + 1).flatMap(record => record.changes);
+    const restored = changes.length ? await undoFileChanges(changes, roots, [], async file => {
+      // Persist completed files so an I/O failure can be retried without undoing twice.
+      const pending = records.map((record, cursor) => {
+        if (cursor <= index) return record;
+        record.changes = record.changes.filter(change => change.absolutePath !== file);
+        record.files = record.changes.map(change => change.path);
+        record.changeCount = record.changes.length;
+        record.bytes = record.changes.reduce((bytes, change) => bytes + (change.rollback?.beforeBase64.length || 0) + 512, 0);
+        return record;
+      }).filter((record, cursor) => cursor <= index || record.changes.length > 0);
+      this.save(sessionId, pending);
+    }) : [];
     const kept = records.slice(0, index + 1);
     this.save(sessionId, kept);
-    return { restored: [...restored], removed: records.length - kept.length };
+    return { restored, removed: records.length - kept.length };
   }
 
   clear(sessionId: string): void {

@@ -1,12 +1,16 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { JsonStore, writeTextAtomic } from '../persistence/JsonStore';
 import { assertLocalSyncPath, readLocalSyncText, remotePathForKey, sanitizeSyncContent } from './SyncDataProtection';
 
 export type ConflictResolution = 'local' | 'remote' | 'merge';
 export type ConflictStatus = 'pending' | 'resolved';
-export interface SyncConflictRecord {
+export interface SyncConflictVersions {
+  localMtime?: number; remoteMtime?: number; localHash?: string; remoteHash?: string;
+  localDeleted?: boolean; remoteDeleted?: boolean; remoteEtag?: string;
+}
+export interface SyncConflictRecord extends SyncConflictVersions {
   id: string; version: 1; key: string; localPath: string; remotePath: string;
   remoteCopyPath: string; deviceId: string; createdAt: number; updatedAt: number;
   status: ConflictStatus; resolution?: ConflictResolution; resolvedAt?: number;
@@ -36,6 +40,10 @@ export class WebDAVConflictStore {
     assertLocalSyncPath(record.localPath);
     assertLocalSyncPath(`${record.localPath}.bak`);
     assertLocalSyncPath(record.remoteCopyPath);
+    for (const time of [record.localMtime, record.remoteMtime]) if (time !== undefined && (!Number.isFinite(time) || time < 0)) throw new Error('Invalid conflict version.');
+    for (const hash of [record.localHash, record.remoteHash]) if (hash !== undefined && !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid conflict version.');
+    for (const deleted of [record.localDeleted, record.remoteDeleted]) if (deleted !== undefined && typeof deleted !== 'boolean') throw new Error('Invalid conflict version.');
+    if (record.remoteEtag !== undefined && (typeof record.remoteEtag !== 'string' || record.remoteEtag.length > 1024 || /[\r\n\0]/.test(record.remoteEtag))) throw new Error('Invalid conflict version.');
   }
 
   private state(): ConflictIndex {
@@ -45,6 +53,7 @@ export class WebDAVConflictStore {
       this.validate(record);
       // Upgrade pre-fix conflict copies in place, without a plaintext .bak.
       for (const copy of [record.remoteCopyPath, `${record.remoteCopyPath}.bak`]) {
+        if (record.remoteDeleted) continue;
         if (!fs.existsSync(copy)) continue;
         const original = readLocalSyncText(copy);
         const sanitized = sanitizeSyncContent(record.key, original);
@@ -54,9 +63,21 @@ export class WebDAVConflictStore {
     return state;
   }
 
-  preserve(key: string, localPath: string, remotePath: string, content: Buffer): SyncConflictRecord {
-    const sanitized = sanitizeSyncContent(key, new TextDecoder('utf-8', { fatal: true }).decode(content));
+  preserve(key: string, localPath: string, remotePath: string, content: Buffer | null, versions: SyncConflictVersions = {}): SyncConflictRecord {
+    const sanitized = content === null ? undefined : sanitizeSyncContent(key, new TextDecoder('utf-8', { fatal: true }).decode(content));
+    const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+    const localDeleted = !fs.existsSync(localPath);
+    const snapshot: SyncConflictVersions = {
+      ...versions, localDeleted, remoteDeleted: content === null,
+      localMtime: versions.localMtime ?? (localDeleted ? 0 : fs.statSync(localPath).mtimeMs),
+      localHash: versions.localHash ?? (localDeleted ? undefined : digest(sanitizeSyncContent(key, readLocalSyncText(localPath)))),
+      remoteHash: sanitized === undefined ? undefined : digest(sanitized),
+    };
     const state = this.state();
+    const duplicate = state.conflicts.find(record => record.status === 'pending' && record.key === key &&
+      record.localPath === path.resolve(localPath) && record.localDeleted === snapshot.localDeleted &&
+      record.remoteDeleted === snapshot.remoteDeleted && record.localHash === snapshot.localHash && record.remoteHash === snapshot.remoteHash);
+    if (duplicate) return duplicate;
     if (state.conflicts.length >= 10_000) throw new Error('Conflict limit reached.');
     const now = Date.now();
     const safeKey = key.replace(/[^A-Za-z0-9._-]+/g, '_');
@@ -64,10 +85,11 @@ export class WebDAVConflictStore {
     const record: SyncConflictRecord = {
       id: `conflict_${randomUUID()}`, version: 1, key, localPath: path.resolve(localPath), remotePath,
       remoteCopyPath, deviceId: state.deviceId, createdAt: now, updatedAt: now, status: 'pending',
+      ...snapshot,
     };
     this.validate(record);
     fs.mkdirSync(this.root, { recursive: true });
-    writeTextAtomic(remoteCopyPath, sanitized, false);
+    if (sanitized !== undefined) writeTextAtomic(remoteCopyPath, sanitized, false);
     state.conflicts.push(record);
     this.index.saveSync(state);
     return record;
@@ -79,7 +101,9 @@ export class WebDAVConflictStore {
     const state = this.state();
     const record = state.conflicts.find(r => r.id === id && r.status === 'pending');
     if (!record) return null;
-    record.status = 'resolved'; record.resolution = resolution; record.resolvedAt = Date.now(); record.updatedAt = record.resolvedAt;
+    for (const pending of state.conflicts.filter(item => item.key === record.key && item.status === 'pending')) {
+      pending.status = 'resolved'; pending.resolution = resolution; pending.resolvedAt = Date.now(); pending.updatedAt = pending.resolvedAt;
+    }
     this.index.saveSync(state);
     return record;
   }

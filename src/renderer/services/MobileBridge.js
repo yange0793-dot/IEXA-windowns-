@@ -74,6 +74,7 @@ async function verifyMobileAccess() {
     if (status.authenticated) {
       document.body.dataset.mobileClient = status.local ? 'desktop' : 'paired';
       document.body.dataset.mobileCapability = status.capability || 'full';
+      window.refreshFollowUpCapability?.();
       // A previous attempt may have parked the page in the pairing layout; the
       // cookie now proves this device is known, so drop that state.
       document.body.classList.remove('is-pairing');
@@ -113,6 +114,7 @@ async function verifyMobileAccess() {
     if (!response.ok) throw new Error(data.error || '配对失败。');
     document.body.dataset.mobileClient = 'paired';
     document.body.dataset.mobileCapability = data.device?.capability || 'chat';
+    window.refreshFollowUpCapability?.();
     document.body.classList.remove('is-pairing');
     gate.hidden = true;
     return true;
@@ -160,6 +162,7 @@ function installMobilePinForm({ pinForm, pinInput, pinError, pinSubmit, message,
       if (!response.ok) throw new Error(data.error || '验证码不正确。');
       document.body.dataset.mobileClient = 'paired';
       document.body.dataset.mobileCapability = data.device?.capability || 'chat';
+      window.refreshFollowUpCapability?.();
       document.body.classList.remove('is-pairing');
       gate.hidden = true;
       pinInput.value = '';

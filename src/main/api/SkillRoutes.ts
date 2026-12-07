@@ -6,10 +6,9 @@
  * text for the rest of its life.
  */
 import * as fs from 'fs';
-import * as path from 'path';
 import * as http from 'http';
 import { URL } from 'url';
-import { jsonReply, readBody, HttpError } from './HttpServer';
+import { jsonReply, readBody } from './HttpServer';
 import { SkillStore } from '../skills/SkillStore';
 
 export interface SkillRouteContext {
@@ -89,27 +88,21 @@ if (url.pathname.startsWith('/api/skills/')) {
       }
 
       if (req.method === 'PUT') {
+        if (!ctx.skills.get(id)) { jsonReply(res, 404, { error: '未找到' }); return true; }
         const body = await readBody(req);
         try {
           const data = JSON.parse(body || '{}');
-          if (typeof data.enabled === 'boolean') {
-            ctx.skills.setEnabled(id, data.enabled);
-          }
-          if (typeof data.systemPrompt === 'boolean') {
-            ctx.skills.setSystemPrompt(id, data.systemPrompt);
-          }
-          if (typeof data.content === 'string' && data.content.trim()) {
-            // Rewrite SKILL.md
-            const skill = ctx.skills.get(id);
-            if (skill) {
-              fs.writeFileSync(skill.skillPath, data.content, 'utf-8');
-              ctx.skills.reload();
-            }
-          }
+          if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('更新内容需要对象。');
+          if (data.content !== undefined && typeof data.content !== 'string') throw new Error('content 需要 SKILL.md 文本。');
+          const updated = ctx.skills.update(id, {
+            content: data.content,
+            enabled: typeof data.enabled === 'boolean' ? data.enabled : undefined,
+            systemPrompt: typeof data.systemPrompt === 'boolean' ? data.systemPrompt : undefined,
+          });
+          if (!updated) { jsonReply(res, 404, { error: '未找到' }); return true; }
           // Rebuild agents so updated system-level skill content is used on the
           // next request instead of remaining captured in an old prompt.
-        ctx.skillsChanged();
-          const updated = ctx.skills.get(id);
+          ctx.skillsChanged();
           jsonReply(res, 200, { skill: updated });
         } catch (err) {
           jsonReply(res, 400, { error: (err as Error).message });

@@ -44,7 +44,14 @@ export async function handleWebDAVRoute(req: http.IncomingMessage, res: http.Ser
   if (url.pathname === '/api/webdav/test' && req.method === 'POST') {
     try {
       const { url: endpoint, username, password } = JSON.parse(await readBody(req));
-      const result = await context.testConnection({ url: endpoint, username, password, enabled: true, autoSync: false, lastSync: 0 });
+      const existing = context.loadConfig();
+      const unchanged = !password || password === context.maskPassword(existing.password);
+      // A saved secret must never follow an edited endpoint or account.
+      if (unchanged && existing.password && (endpoint !== existing.url || username !== existing.username)) {
+        jsonReply(res, 400, { ok: false, error: '服务器或用户名已更改，请重新输入密码。' });
+        return true;
+      }
+      const result = await context.testConnection({ url: endpoint, username, password: unchanged ? existing.password : password, enabled: true, autoSync: false, lastSync: 0 });
       jsonReply(res, result.ok ? 200 : 400, result);
     } catch { jsonReply(res, 400, { error: '无效的 JSON' }); }
     return true;

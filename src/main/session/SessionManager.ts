@@ -9,5 +9,10 @@ export class SessionManager<T> {
   async save(id: string, value: T): Promise<void> { await new JsonStore<T>(this.file(id), () => value).save(value); }
   loadSync(id: string): T | null { const file = this.file(id); if (!syncFs.existsSync(file) && !syncFs.existsSync(`${file}.bak`)) return null; return new JsonStore<T>(file, () => { throw new Error(`Session ${id} is unavailable`); }).loadSync(); }
   saveSync(id: string, value: T): void { new JsonStore<T>(this.file(id), () => value).saveSync(value); }
-  deleteSync(id: string): void { try { syncFs.unlinkSync(this.file(id)); } catch (error: unknown) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } }
+  deleteSync(id: string): void {
+    for (const file of [this.file(id), `${this.file(id)}.bak`]) {
+      try { syncFs.unlinkSync(file); }
+      catch (error: unknown) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    }
+  }
 }

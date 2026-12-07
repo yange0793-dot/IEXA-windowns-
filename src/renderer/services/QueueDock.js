@@ -118,6 +118,7 @@
     edit.setAttribute('aria-label', t('dock.edit', 'Edit'));
     edit.innerHTML = icon('edit');
     edit.addEventListener('click', () => {
+      if (window.editQueuedMessage) { window.editQueuedMessage(item.id); return; }
       const input = document.getElementById('chatInput');
       if (input) {
         input.value = String(item.text || item.displayText || '');

@@ -21,6 +21,8 @@ export interface ChatMessage {
   content: string;
   thinking?: string;
   transcript?: TranscriptEvents;
+  /** Opaque signed Gemini steps and their paired results, for restart replay. */
+  geminiHistory?: import('../providers/types').AgentMessage[];
   thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   toolCalls?: { id: string; name: string; args: Record<string, unknown>; result?: { metadata?: Record<string, unknown>; output: string; success: boolean; executionStatus?: import('../runtime/ToolLifecycle').ToolExecutionStatus; durationMs?: number; todos?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; pluginUI?: import('../plugins/PluginPresentation').PluginPresentation; fileChange?: NonNullable<import('../providers/types').ToolExecutionResult['fileChange']>; artifacts?: NonNullable<import('../providers/types').ToolExecutionResult['artifacts']> } }[];
   fileUndo?: { paths: string[]; timestamp: number };

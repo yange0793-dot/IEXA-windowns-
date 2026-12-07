@@ -148,6 +148,8 @@ export class OpenAIProvider {
     let startedText = false;
     let reasoningContent = '';
     let emittedReasoningContent = false;
+    let refused = false;
+    let hasRefusalText = false;
     // Wait for the terminal [DONE]/stream close: usage may arrive after the
     // chunk that contains finish_reason.
     let pendingStopReason: AgentStopReason | null = null;
@@ -318,6 +320,17 @@ export class OpenAIProvider {
               yield { type: 'textDelta', text: delta.content };
             }
 
+            if (typeof delta.refusal === 'string' && delta.refusal) {
+              refused = true;
+              pendingStopReason = 'refusal';
+              hasRefusalText = true;
+              if (!startedText) {
+                startedText = true;
+                yield { type: 'contentBlockStart', block: { type: 'text' } };
+              }
+              yield { type: 'textDelta', text: delta.refusal };
+            }
+
             // Handle finish
             if (choice.finish_reason) {
               if (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call') {
@@ -342,9 +355,15 @@ export class OpenAIProvider {
               // Do not end the generator here. With `include_usage`, many
               // OpenAI-compatible APIs send usage in the following empty-choice
               // SSE frame. It is handled above before this stream terminates.
-              pendingStopReason = 'endTurn';
-              if (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call') pendingStopReason = 'toolUse';
-              else if (choice.finish_reason === 'length') pendingStopReason = 'maxTokens';
+              refused ||= choice.finish_reason === 'content_filter';
+              if (refused && !hasRefusalText && !startedText) {
+                startedText = true;
+                yield { type: 'contentBlockStart', block: { type: 'text' } };
+                yield { type: 'textDelta', text: 'Response blocked by the provider (content_filter).' };
+              }
+              pendingStopReason = refused ? 'refusal' : 'endTurn';
+              if (!refused && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call')) pendingStopReason = 'toolUse';
+              else if (!refused && choice.finish_reason === 'length') pendingStopReason = 'maxTokens';
             }
           } catch (e) {
             if (e instanceof SyntaxError) continue;
@@ -448,6 +467,29 @@ export class OpenAIProvider {
     // A completed reasoning item repeats the entire summary after streaming
     // deltas. Retain this flag to use it only as a fallback, not duplicate UI.
     let sawReasoningDelta = false;
+    let refused = false;
+    const refusalText = new Map<string, string>();
+    const refusalKey = (event: Record<string, any>): string =>
+      `${event.item_id ?? event.output_index ?? ''}:${event.content_index ?? 0}`;
+    const emitRefusal = function* (key: string, text: string, delta = false): Generator<AgentStreamEvent> {
+      refused = true;
+      const previous = refusalText.get(key) || '';
+      const next = delta ? previous + text : text;
+      const suffix = delta ? text : next.startsWith(previous) ? next.slice(previous.length) : previous ? '' : next;
+      refusalText.set(key, next);
+      if (!suffix) return;
+      if (!startedText) { startedText = true; yield { type: 'contentBlockStart', block: { type: 'text' } }; }
+      yield { type: 'textDelta', text: suffix };
+    };
+    const emitItemRefusals = function* (item: Record<string, any>, outputIndex?: number): Generator<AgentStreamEvent> {
+      if (!Array.isArray(item.content)) return;
+      for (let index = 0; index < item.content.length; index++) {
+        const part = item.content[index];
+        if (part?.type === 'refusal') {
+          yield* emitRefusal(`${item.id ?? outputIndex ?? ''}:${index}`, String(part.refusal || ''));
+        }
+      }
+    };
     const calls = new Map<string, { id: string; callId: string; name: string; args: string; started: boolean; completed: boolean }>();
 
     const ensureCall = (item: Record<string, unknown>): { id: string; callId: string; name: string; args: string; started: boolean; completed: boolean } => {
@@ -487,6 +529,14 @@ export class OpenAIProvider {
           ProviderError.throwIfErrorFrame(event, eventType);
           const type = String(event.type || eventType || '');
 
+          if (type === 'response.refusal.delta' || type === 'response.refusal.done') {
+            yield* emitRefusal(refusalKey(event), String(type.endsWith('.delta') ? event.delta || '' : event.refusal || ''), type.endsWith('.delta'));
+            continue;
+          }
+          if (type === 'response.content_part.done' && event.part?.type === 'refusal') {
+            yield* emitRefusal(refusalKey(event), String(event.part.refusal || ''));
+            continue;
+          }
           if (type === 'response.output_text.delta') {
             const delta = String(event.delta || '');
             if (delta) {
@@ -546,6 +596,7 @@ export class OpenAIProvider {
           }
           if (type === 'response.output_item.done') {
             const item = (event.item || {}) as Record<string, unknown>;
+            yield* emitItemRefusals(item, event.output_index);
             if (item.type === 'reasoning' && this.thinkingLevel !== 'off' && !sawReasoningDelta) {
               const summary = Array.isArray(item.summary)
                 ? item.summary.map((part: any) => String(part?.text || '')).filter(Boolean).join('\n')
@@ -563,8 +614,19 @@ export class OpenAIProvider {
             }
             continue;
           }
-          if (type === 'response.completed' || (type === 'response.incomplete' && event.response?.incomplete_details?.reason === 'max_output_tokens')) {
+          if (type === 'response.completed' || (type === 'response.incomplete' && ['max_output_tokens', 'content_filter'].includes(event.response?.incomplete_details?.reason))) {
             const completed = (event.response || {}) as Record<string, any>;
+            if (Array.isArray(completed.output)) {
+              for (let index = 0; index < completed.output.length; index++) {
+                yield* emitItemRefusals(completed.output[index], index);
+              }
+            }
+            refused ||= completed.incomplete_details?.reason === 'content_filter';
+            if (refused && !startedText) {
+              startedText = true;
+              yield { type: 'contentBlockStart', block: { type: 'text' } };
+              yield { type: 'textDelta', text: 'Response blocked by the provider (content_filter).' };
+            }
             const usage = completed.usage || event.usage;
             if (usage) {
               const responsePromptTokens = Number(usage.input_tokens || usage.prompt_tokens || 0);
@@ -582,7 +644,7 @@ export class OpenAIProvider {
             }
             for (const call of calls.values()) yield* finishCall(call);
             emittedDone = true;
-            yield { type: 'done', stopReason: type === 'response.incomplete' ? 'maxTokens' : calls.size ? 'toolUse' : 'endTurn' };
+            yield { type: 'done', stopReason: refused ? 'refusal' : type === 'response.incomplete' ? 'maxTokens' : calls.size ? 'toolUse' : 'endTurn' };
             return;
           }
       }
@@ -635,13 +697,11 @@ export class OpenAIProvider {
     if (this.reasoningWireMode === 'plain' || this.thinkingLevel === 'off') return;
     const model = this.model.toLowerCase();
     if (!this.reasoningLevels?.length && !isGptReasoningModel(model) && !isGlm53FlashModel(model) && !/o[1-9]|reason|codex/.test(model)) return;
-    const effort: Record<string, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'high', max: 'high', ultra: 'high' };
     // Responses does not stream a displayable reasoning trace by default. Ask
     // for the model-produced summary so the UI can render a thinking block,
     // without exposing the encrypted private chain of thought.
     body.reasoning = {
-      effort: this.reasoningLevels?.includes(this.thinkingLevel as NonNullable<ProviderConfig['reasoningLevels']>[number])
-        ? this.thinkingLevel : effort[this.thinkingLevel] || 'medium',
+      effort: this.thinkingLevel === 'ultra' && !this.reasoningLevels?.length ? 'max' : this.thinkingLevel,
       summary: 'auto',
     };
   }

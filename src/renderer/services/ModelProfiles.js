@@ -1230,6 +1230,9 @@ async function deleteProfile(id) {
 // ---- Profile Editor ----
 function showProfileEditor(profile) {
   const overlay = document.getElementById('profileEditorOverlay');
+  overlay._profileMetadata = profile ? { provider: profile.provider, model: profile.model,
+    contextWindow: profile.contextWindow, maxOutputTokens: profile.maxOutputTokens,
+    contextCompactionLimit: profile.contextCompactionLimit } : null;
   document.getElementById('profileEditorTitle').textContent = profile ? IexaI18n.t('model.editTitle') : IexaI18n.t('model.addTitle');
   document.getElementById('profileEditorId').value = profile ? profile.id : '';
   document.getElementById('profileEditorName').value = profile ? profile.name : '';
@@ -1327,13 +1330,13 @@ async function fetchModels() {
     // Models can be strings or objects { id, contextWindow?, maxOutputTokens? }
     const modelList = data.models.map(m => {
       if (typeof m === 'string') return { id: m };
-      return { id: m.id, contextWindow: m.contextWindow };
+      return { id: m.id, contextWindow: m.contextWindow, maxOutputTokens: m.maxOutputTokens };
     });
     select.innerHTML = IexaI18n.t('model.chooseModel') +
       modelList.map(m => {
         const label = m.contextWindow ? m.id + '  (' + formatContextTokensForDisplay(m.contextWindow) + ')' : m.id;
         const contextWindow = m.contextWindow || '';
-        return `<option value="${escapeHtml(m.id)}" data-context-window="${escapeHtml(String(contextWindow))}">${escapeHtml(label)}</option>`;
+        return `<option value="${escapeHtml(m.id)}" data-context-window="${escapeHtml(String(contextWindow))}" data-max-output-tokens="${escapeHtml(String(m.maxOutputTokens || ''))}">${escapeHtml(label)}</option>`;
       }).join('');
     select.style.display = 'block';
     hint.textContent = IexaI18n.t('model.found', { count: modelList.length });
@@ -1350,10 +1353,16 @@ async function saveProfile() {
   const modelSelect = document.getElementById('profileEditorModelSelect');
   let profileModel = document.getElementById('profileEditorModel').value.trim();
   let contextWindow = undefined;
+  let maxOutputTokens;
+  const prior = document.getElementById('profileEditorOverlay')._profileMetadata;
+  const sameModel = prior && prior.model === profileModel && prior.provider === document.getElementById('profileEditorProvider').value;
+  if (sameModel) { contextWindow = prior.contextWindow; maxOutputTokens = prior.maxOutputTokens; }
   if (modelSelect && modelSelect.value && profileModel === modelSelect.value) {
     const selectedOption = modelSelect.selectedOptions[0];
     const cw = Number(selectedOption?.dataset.contextWindow);
     if (Number.isFinite(cw) && cw > 0) contextWindow = cw;
+    const outputLimit = Number(selectedOption?.dataset.maxOutputTokens);
+    if (Number.isFinite(outputLimit) && outputLimit > 0) maxOutputTokens = outputLimit;
   }
   const profile = {
     id: id || undefined,
@@ -1376,6 +1385,8 @@ async function saveProfile() {
     baseURL: document.getElementById('profileEditorBaseURL').value.trim(),
     userAgent: document.getElementById('profileEditorUserAgent').value,
     contextWindow: contextWindow,
+    maxOutputTokens,
+    contextCompactionLimit: sameModel ? prior.contextCompactionLimit : undefined,
     fastModeSupported: !!document.getElementById('profileEditorFastMode').checked,
     apiMode: document.getElementById('profileEditorProvider').value === 'anthropic' ? 'anthropic_messages'
       : document.getElementById('profileEditorApiMode').value === 'responses' ? 'responses' : 'chat_completions',

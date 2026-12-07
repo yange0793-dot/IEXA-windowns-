@@ -88,13 +88,13 @@ async function segmentImage(bitmap) {
   const session = await ensurePetSession();
   const size = PET_INPUT_SIZE;
 
-  // Preprocess: cover-fit into a square, NCHW, ImageNet normalisation.
+  // Preprocess: contain the full image in a square, NCHW, ImageNet normalisation.
   const canvas = document.createElement('canvas');
   canvas.width = size; canvas.height = size;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, size, size);
-  const scale = Math.max(size / bitmap.width, size / bitmap.height);
+  const scale = Math.min(size / bitmap.width, size / bitmap.height);
   const drawW = bitmap.width * scale;
   const drawH = bitmap.height * scale;
   ctx.drawImage(bitmap, (size - drawW) / 2, (size - drawH) / 2, drawW, drawH);
@@ -136,7 +136,7 @@ async function segmentImage(bitmap) {
   scaledMask.width = out.width;
   scaledMask.height = out.height;
   const scaledCtx = scaledMask.getContext('2d');
-  // The model saw a cover-fit square; map it back to the same box.
+  // Remove the letterbox padding and map the full source rectangle back.
   const offsetX = (size - drawW) / 2;
   const offsetY = (size - drawH) / 2;
   scaledCtx.drawImage(maskCanvas, offsetX, offsetY, drawW, drawH, 0, 0, out.width, out.height);

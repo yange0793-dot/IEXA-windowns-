@@ -652,10 +652,12 @@
     try {
       const disk = await call('read', { workspaceId: state.id, path: file.path });
       if (file.saving || file.revision !== revision || state.files.get(file.path) !== file) return;
-      if (disk.revision === file.revision) return;
-      if (file.dirty) file.conflict = disk;
+      const wasMissing = file.missing; file.missing = false;
+      if (disk.revision === file.revision) {
+        if (!wasMissing) return;
+        file.conflict = null; file.dirty = file.model.getValue() !== disk.content;
+      } else if (file.dirty) file.conflict = disk;
       else { file.content = disk.content; file.revision = disk.revision; const view = ownsEditorModel(file) ? editor.saveViewState() : null; file.model.setValue(disk.content); if (view && ownsEditorModel(file)) editor.restoreViewState(view); file.dirty = false; file.conflict = null; }
-      file.missing = false;
     } catch (error) { if (/ENOENT|not found|不存在|找不到|已删除/i.test(error.message || '')) { file.missing = true; } }
     if (state === current) { renderTabs(); renderConflict(); syncContext(); }
   }
@@ -697,12 +699,15 @@
   }
   async function runServer(restart) {
     if (!current) return; const state = current; if (!state.inspection) await inspectProject(state);
-    if (/\.html?$/i.test(state.activePath) && !state.server.script) return ensureWebPreview(state, restart);
+    if (state !== current) return;
     const script = $('ideScript').value; const item = state.inspection?.scripts?.find(candidate => candidate.name === script);
+    if (!item && !state.inspection?.scripts?.length && /\.html?$/i.test(state.activePath) && !state.server.script) return ensureWebPreview(state, restart);
     if (state.inspection?.type !== 'static' && !item) { message(t('noScript'), true); return; }
     if (item && !(await dialog('confirm', `${t('scriptConfirm')}\n\n${state.root}\n${item.name}: ${item.command}`))) return;
+    if (state !== current) return;
+    const method = restart || (item && state.server.status === 'running' && state.server.script !== script) ? 'restart' : 'start';
     state.server = { ...state.server, status: 'starting', error: '' }; renderServer();
-    try { state.server = await call(restart ? 'restart' : 'start', { workspaceId: state.id, ...(item ? { script, confirmed: true } : {}) }); }
+    try { state.server = await call(method, { workspaceId: state.id, ...(item ? { script, confirmed: true } : {}) }); }
     catch (error) { state.server = { ...state.server, status: 'error', error: error.message }; throw error; }
     finally { if (state === current) renderServer(); }
   }
@@ -819,7 +824,7 @@
   function isSinglePane() { return !expanded || $('idePanel')?.classList.contains('is-narrow'); }
   function showFiles() { explorerShown = true; narrowExplorer = true; applyLayout(); $('ideFileSearch')?.focus(); }
   async function ensureWebPreview(state = current, restart = false) {
-    if (!state || !/\.html?$/i.test(state.activePath)) return;
+    if (!state || !/\.html?$/i.test(state.activePath) || state.inspection?.scripts?.length) return;
     if (state.previewStarting) { await state.previewStarting; if (state !== current || paneMode === 'code') return; }
     const entryPath = state.activePath;
     if (!restart && state.server.status === 'running' && (state.server.script || state.previewEntry === entryPath)) return;

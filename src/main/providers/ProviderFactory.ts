@@ -39,19 +39,19 @@ export class ProviderFactory {
       case 'openrouter':
         return new OpenAIProvider({
           ...effectiveConfig,
-          baseURL: 'https://openrouter.ai/api/v1',
+          baseURL: config.baseURL || 'https://openrouter.ai/api/v1',
           name: 'openrouter',
         });
       case 'xai':
         return new OpenAIProvider({
           ...effectiveConfig,
-          baseURL: 'https://api.x.ai/v1',
+          baseURL: config.baseURL || 'https://api.x.ai/v1',
           name: 'xai',
         });
       case 'deepseek':
         return new OpenAIProvider({
           ...effectiveConfig,
-          baseURL: 'https://api.deepseek.com/v1',
+          baseURL: config.baseURL || 'https://api.deepseek.com/v1',
           name: 'deepseek',
         });
       case 'custom':

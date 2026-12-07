@@ -63,7 +63,7 @@ test('all inference protocols use the relay with client-owned models, credential
   assert.equal(chat.headers['x-mixrouter-upstream'], 'https://provider.invalid/v1/chat/completions');
   assert.equal(anthropic.headers['x-mixrouter-upstream'], 'https://provider.invalid/v1/messages');
   assert.equal(gemini.headers['x-mixrouter-upstream'],
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=client-key');
+    'https://provider.invalid/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=client-key');
   assert.equal(responses.headers.authorization, 'Bearer client-key');
   assert.equal(anthropic.headers['x-api-key'], 'client-key');
   const body = JSON.parse(responses.raw);

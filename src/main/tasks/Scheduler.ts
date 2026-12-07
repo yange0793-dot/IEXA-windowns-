@@ -174,7 +174,12 @@ export class TaskScheduler {
     if (this.timer) return;
     // A task whose saved slot predates this launch is reported, then rolled
     // forward: replaying every missed occurrence would fire a burst at login.
-    for (const task of this.tasks) this.recoverMissed(task);
+    const now = this.now();
+    const recovered = this.tasks.filter((task) => this.recoverMissed(task, now));
+    if (recovered.length) {
+      this.persist();
+      for (const task of recovered) this.emit(task);
+    }
     this.timer = setInterval(() => void this.tick(), this.tickMs);
     this.timer.unref?.();
     void this.tick();
@@ -196,12 +201,16 @@ export class TaskScheduler {
         task.enabled
         && !this.running.has(task.id)
         && task.nextRunAt !== null
-        && task.nextRunAt <= now);
-      for (const task of due) {
-        if (now - (task.nextRunAt as number) > this.graceMs) {
+        && task.nextRunAt <= now).map((task) => ({ id: task.id, nextRunAt: task.nextRunAt }));
+      for (const occurrence of due) {
+        const task = this.find(occurrence.id);
+        const dispatchAt = this.now();
+        if (!task || !task.enabled || this.running.has(task.id) || task.nextRunAt === null ||
+            task.nextRunAt !== occurrence.nextRunAt || task.nextRunAt > dispatchAt) continue;
+        if (dispatchAt - task.nextRunAt > this.graceMs) {
           task.lastStatus = 'missed';
           task.lastError = '应用当时未运行';
-          this.rollForward(task, now);
+          this.rollForward(task, dispatchAt);
           this.persist();
           this.emit(task);
           continue;
@@ -218,6 +227,7 @@ export class TaskScheduler {
   private async execute(task: ScheduledTask, scheduled: boolean): Promise<void> {
     this.running.add(task.id);
     const startedAt = this.now();
+    const scheduledAt = task.nextRunAt;
     try {
       let sessionId = task.sessionId;
       if (task.sessionMode === 'existing' && task.sessionId) {
@@ -240,7 +250,7 @@ export class TaskScheduler {
     } finally {
       this.running.delete(task.id);
       task.lastRunAt = startedAt;
-      if (scheduled) this.rollForward(task, this.now());
+      if (scheduled && task.nextRunAt === scheduledAt) this.rollForward(task, this.now());
       this.persist();
       this.emit(task);
     }
@@ -251,15 +261,18 @@ export class TaskScheduler {
     task.nextRunAt = task.enabled ? nextRunAfter(task.schedule, anchor) : null;
   }
 
-  private recoverMissed(task: ScheduledTask): void {
-    if (!task.enabled) { task.nextRunAt = null; return; }
-    const now = this.now();
-    if (task.nextRunAt === null) { task.nextRunAt = nextRunAfter(task.schedule, now); return; }
-    if (task.nextRunAt > now) return;
-    if (now - task.nextRunAt <= this.graceMs) return; // still due; tick will run it
+  private recoverMissed(task: ScheduledTask, now: number): boolean {
+    if (!task.enabled) {
+      const changed = task.nextRunAt !== null;
+      task.nextRunAt = null;
+      return changed;
+    }
+    if (task.nextRunAt === null) { task.nextRunAt = nextRunAfter(task.schedule, now); return true; }
+    if (task.nextRunAt >= now) return false;
     task.lastStatus = 'missed';
     task.lastError = '应用当时未运行';
     task.nextRunAt = nextRunAfter(task.schedule, now);
+    return true;
   }
 
   private repairSchedule(task: ScheduledTask): void {

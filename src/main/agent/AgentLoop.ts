@@ -189,6 +189,7 @@ export interface AgentLoopConfig {
 export class AgentLoop {
   private config: AgentLoopConfig;
   private agentHistory: AgentMessage[] = [];
+  private geminiTurnHistory: AgentMessage[] = [];
   private isCancelled = false;
   private callbacks: AgentLoopCallbacks | null = null;
   private providerTurnContext: ProviderTurnContext = {};
@@ -404,6 +405,7 @@ export class AgentLoop {
 
   reset(): void {
     this.agentHistory = [];
+    this.geminiTurnHistory = [];
     this.pendingSteers = [];
     this.completionAbort = null;
     this.isCancelled = false;
@@ -499,6 +501,7 @@ export class AgentLoop {
     msgs: Array<{
       role: string;
       content?: string;
+      geminiHistory?: AgentMessage[];
       attachments?: Array<{ name?: string; savedPath?: string; mime?: string }>;
       toolCalls?: Array<{
         id: string;
@@ -510,6 +513,7 @@ export class AgentLoop {
     options: { budgetTokens?: number } = {},
   ): void {
     this.agentHistory = [];
+    this.geminiTurnHistory = [];
     this.restoredSummaryInjected = false;
     const requested = Math.floor(Number(options.budgetTokens) || 0);
     const budget = requested > 0
@@ -530,6 +534,7 @@ export class AgentLoop {
     for (let index = turns.length - 1; index >= 0; index--) {
       const hydrated = this.hydrateSavedTurn(turns[index]);
       if (hydrated.length === 0) continue;
+      if (index === turns.length - 1 && this.config.provider.name === 'gemini') this.geminiTurnHistory = hydrated.slice(1);
       const turnTokens = estimateMessageTokens(hydrated);
       if (retainedTokens > 0 && retainedTokens + turnTokens > budget) break;
       this.agentHistory.unshift(...hydrated);
@@ -541,6 +546,7 @@ export class AgentLoop {
     messages: Array<{
       role: string;
       content?: string;
+      geminiHistory?: AgentMessage[];
       attachments?: Array<{ name?: string; savedPath?: string; mime?: string }>;
       toolCalls?: Array<{
         id: string;
@@ -564,15 +570,24 @@ export class AgentLoop {
           parts: [{ type: 'text', text: combined }],
         });
       } else if (m.role === 'assistant') {
+        if (this.config.provider.name === 'gemini' && m.geminiHistory?.length) {
+          const replay = structuredClone(m.geminiHistory);
+          const paired = replay.every((message, index) => message.parts.every(part => part.type !== 'toolUse'
+            || replay[index + 1]?.parts.some(result => result.type === 'toolResult' && result.id === part.id)));
+          if (paired) {
+            hydrated.push(...replay);
+            continue;
+          }
+        }
         // Retain the newest completed calls from a saved turn. Keeping a call
         // always means keeping its paired result, which preserves provider
         // tool protocol while avoiding replaying an unbounded task trace.
         const completedCalls = (m.toolCalls || [])
           .filter((tc) => tc.id && tc.name && tc.result)
           .slice(-MAX_REHYDRATED_TOOL_RESULTS_PER_TURN);
-        if (this.config.provider.name === 'anthropic' && completedCalls.length > 0) {
-          // Persisted transcripts do not contain Anthropic's signed thinking.
-          // Replaying synthetic tool_use without that signature can be rejected;
+        if (['anthropic', 'gemini'].includes(this.config.provider.name) && completedCalls.length > 0) {
+          // Legacy transcripts do not contain the provider's signed metadata.
+          // Replaying synthetic tool calls without it can be rejected;
           // retain the result as bounded history text instead of a live tool call.
           const summary = completedCalls.map(tc =>
             `[Previously completed ${tc.name}: ${tc.result?.success === false ? 'failed' : 'ok'}] ${compactToolResultForContext(String(tc.result?.output || ''), tc.name, this.config.toolRuntime.registry?.has('job_output') ? tc.id : undefined)}`
@@ -610,6 +625,20 @@ export class AgentLoop {
     return this.agentHistory.length;
   }
 
+  getGeminiHistory(): AgentMessage[] | undefined {
+    if (this.config.provider.name !== 'gemini' || !this.geminiTurnHistory.length) return undefined;
+    // Persist protocol metadata and text results; historical image pixels follow
+    // the existing restart policy and stay outside the transcript replay.
+    return structuredClone(this.geminiTurnHistory.map(message => ({
+      ...message,
+      parts: message.parts.filter(part => part.type !== 'imageData').map(part => {
+        if (part.type !== 'toolResult') return part;
+        const { imageData, imageMimeType, ...result } = part;
+        return result;
+      }),
+    })));
+  }
+
   async run(
     userMessage: string,
     tools: AgentToolDefinition[],
@@ -625,6 +654,7 @@ export class AgentLoop {
     this.callbacks = callbacks;
     this.isCancelled = false;
     if (!resuming) {
+      this.geminiTurnHistory = [];
       this.providerTurnContext = {};
       this.generationMs = 0;
       this.firstTokenMs = 0;
@@ -827,6 +857,7 @@ export class AgentLoop {
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; parseError?: string }> = [];
       let reasoningContent = '';
       const thinkingBlocks: NonNullable<AgentMessage['thinkingBlocks']> = [];
+      const geminiParts: NonNullable<AgentMessage['geminiParts']> = [];
       let stopReason: AgentStopReason = 'endTurn';
       let usage: LLMUsage | undefined;
       const completionAbort = new AbortController();
@@ -886,6 +917,10 @@ export class AgentLoop {
 
             case 'thinkingBlockComplete':
               thinkingBlocks.push(event.block);
+              break;
+
+            case 'geminiPart':
+              geminiParts.push(structuredClone(event.part));
               break;
 
             case 'toolInputDelta':
@@ -950,9 +985,11 @@ export class AgentLoop {
           role: 'assistant',
           parts: assistantParts,
           ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
+          ...(geminiParts.length ? { geminiParts } : {}),
           ...(reasoningContent ? { reasoningContent } : {}),
         };
         this.agentHistory.push(assistantMsg);
+        if (this.config.provider.name === 'gemini') this.geminiTurnHistory.push(assistantMsg);
 
         // A provider may report `stop`/`endTurn` even when it emitted a
         // function call (notably Gemini and several OpenAI-compatible relays).
@@ -1018,10 +1055,12 @@ export class AgentLoop {
         }
 
         // Add tool results as a user message to history
-        this.agentHistory.push({
+        const resultMessage: AgentMessage = {
           role: 'user',
           parts: toolResults,
-        });
+        };
+        this.agentHistory.push(resultMessage);
+        if (this.config.provider.name === 'gemini') this.geminiTurnHistory.push(resultMessage);
 
         // Continue so the model can inspect tool results even when the
         // provider used a non-standard stop reason alongside the call.
@@ -1040,6 +1079,10 @@ export class AgentLoop {
           // steer at the top of the next iteration.
           if (assistantText) {
             this.agentHistory.push({ role: 'assistant', parts: [{ type: 'text', text: assistantText }] });
+          }
+          for (const call of toolCalls) {
+            callbacks.onToolResult(call.id, { output: 'Tool cancelled by a newer instruction before execution.',
+              success: false, cancelled: true, executionStatus: 'cancelled' });
           }
           retryingTurn = true;
           continue;
@@ -1110,10 +1153,11 @@ export class AgentLoop {
     const signal = this.config.getAbortSignal();
     const callbacks = this.callbacks;
     if (!signal) return { output: 'Tool runtime is not active.', success: false };
-    try { return await this.config.toolRuntime.execute(name, args, { signal, sessionId: this.config.sessionId, toolCallId: id, workspaceDir: this.config.workspaceDir,
+    const executionArgs = structuredClone(args);
+    try { return await this.config.toolRuntime.execute(name, executionArgs, { signal, sessionId: this.config.sessionId, toolCallId: id, workspaceDir: this.config.workspaceDir,
       onToolState: event => {
         callbacks?.onToolState?.(event);
-        if (event.status === 'running' && !event.desktop && !signal.aborted) callbacks?.onToolExecutionStart?.(id, name, args);
+        if (event.status === 'running' && !event.desktop && !signal.aborted) callbacks?.onToolExecutionStart?.(id, name, executionArgs);
       },
     }); }
     catch (error: unknown) { return { output: (error as Error).message || 'Tool execution failed.', success: false }; }
