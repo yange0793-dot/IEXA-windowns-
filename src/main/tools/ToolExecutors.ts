@@ -551,29 +551,15 @@ export class FileTools {
 // Memory Tools
 // =============================================================================
 
-import { ManagedMemoryStore, type MemoryFact } from '../memory/ManagedMemoryStore';
-
-export interface MemoryWriteOptions {
-  key?: string;
-  kind?: MemoryFact['kind'];
-  aliases?: string[];
-  factId?: string;
-  expectedRevision?: number;
-  sessionId?: string;
-  messageId?: string;
-  sourceQuote?: string;
-  operation?: 'save' | 'forget';
-}
-
 export class MemoryTools {
   private readonly memoryDir: string;
-  private readonly store: ManagedMemoryStore;
+  private readonly retriever: MemoryRetriever;
   private writeQueue: Promise<void> = Promise.resolve();
   private canonicalRoot?: string;
 
   constructor(memoryDir: string) {
     this.memoryDir = path.resolve(memoryDir);
-    this.store = new ManagedMemoryStore(this.memoryDir);
+    this.retriever = new MemoryRetriever(this.memoryDir);
   }
 
   private async verifyRoot(): Promise<string> {
@@ -608,54 +594,11 @@ export class MemoryTools {
     await this.verifyMemoryFiles(root);
   }
 
-  private async prepareStore(): Promise<string> {
-    const root = await this.verifyRoot();
-    await this.verifyMemoryFiles(root);
-    await this.store.initialize();
-    await this.store.importLegacy();
-    return root;
-  }
-
-  async writeMemory(content: string = '', options: MemoryWriteOptions = {}): Promise<ToolExecutionResult> {
+  async writeMemory(content: string): Promise<ToolExecutionResult> {
     return this.withWriteLock(async () => {
       try {
-        const operation = options.operation ?? 'save';
-        if (operation !== 'save' && operation !== 'forget') throw new Error('operation must be save or forget.');
-        const hasFactId = options.factId !== undefined;
-        const hasRevision = options.expectedRevision !== undefined;
-        if (hasFactId !== hasRevision) throw new Error('fact_id and expected_revision must be supplied together.');
-        if (hasFactId && !options.factId?.trim()) throw new Error('fact_id must not be empty.');
-        if (hasRevision && (!Number.isSafeInteger(options.expectedRevision) || options.expectedRevision! < 1)) {
-          throw new Error('expected_revision must be a positive safe integer.');
-        }
-        if (operation === 'forget' && !hasFactId) throw new Error('forget requires fact_id and expected_revision.');
-        const text = typeof content === 'string' ? content.trim() : '';
-        if (operation === 'save' && !text) throw new Error('content must not be empty when saving a memory.');
-        const root = await this.prepareStore();
-        if (operation === 'forget') {
-          const fact = await this.store.forget(options.factId!, options.expectedRevision);
-          return {
-            output: `Memory forgotten\nid: ${fact.id}\nrevision: ${fact.revision}`,
-            success: true,
-            metadata: { operation, id: fact.id, revision: fact.revision, fact },
-          };
-        }
-        const { fact, created, changed } = await this.store.upsert({
-          content: text,
-          key: options.key,
-          kind: options.kind,
-          aliases: options.aliases,
-          replacesId: options.factId,
-          expectedRevision: options.expectedRevision,
-          automatic: false,
-          sources: [{
-            sessionId: options.sessionId || 'manual',
-            messageId: options.messageId || 'manual',
-            role: 'manual',
-            quote: options.sourceQuote?.trim() || text,
-            createdAt: Date.now(),
-          }],
-        });
+        const root = await this.verifyRoot();
+        await this.verifyMemoryFiles(root);
         // 本地时间，不是 UTC。
         //
         // 原来用的是 toISOString()，它永远返回 UTC：北京时间凌晨 0 点写的记忆，
@@ -669,7 +612,7 @@ export class MemoryTools {
         const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
         const timestamp = `${today} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
         const filePath = path.join(root, `${today}.md`);
-        const entry = `\n### ${timestamp}\n${text}\n`;
+        const entry = `\n### ${timestamp}\n${content}\n`;
         let exists = false;
         try {
           const stat = await fs.lstat(filePath);
@@ -684,11 +627,7 @@ export class MemoryTools {
         const stat = await fs.lstat(filePath);
         if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Memory log must be a regular file.');
         await fs.appendFile(filePath, entry, { encoding: 'utf8', flag: 'a' });
-        return {
-          output: `Memory saved to ${today}.md\nid: ${fact.id}\nrevision: ${fact.revision}\n${fact.content}`,
-          success: true,
-          metadata: { operation, id: fact.id, revision: fact.revision, fact, created, changed },
-        };
+        return { output: `Memory saved to ${today}.md`, success: true };
       } catch (err: unknown) {
         const error = err as Error;
         return { output: `Error writing memory: ${error.message}`, success: false };
@@ -696,28 +635,23 @@ export class MemoryTools {
     });
   }
 
-  async getMemory(keywords: string = '', limit?: number): Promise<ToolExecutionResult> {
+  async getMemory(keywords: string = '', limit: number = 20): Promise<ToolExecutionResult> {
     try {
-      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error('limit must be a positive safe integer.');
-      await this.prepareStore();
-      const results = await this.store.search(keywords, limit === undefined ? undefined : { limit });
+      const root = await this.verifyRoot();
+      await this.verifyMemoryFiles(root);
+      const results = await this.retriever.search(keywords, { limit });
       if (results.length === 0) {
         return {
           output: keywords
             ? `No memories found matching: ${keywords}`
             : 'No memories found. Start by saving memories with memory_write.',
           success: true,
-          metadata: { facts: [] },
         };
       }
 
       return {
-        output: results.map(({ fact }) => {
-          const pointers = fact.sources.map(({ sessionId, messageId, role, createdAt }) => ({ sessionId, messageId, role, createdAt }));
-          return `### ${fact.id} (revision ${fact.revision})\nKey: ${fact.key}\n${fact.content}\nSources: ${JSON.stringify(pointers)}`;
-        }).join('\n---\n'),
+        output: results.map((result) => `### ${result.file}\n${result.content}`).join('\n---\n'),
         success: true,
-        metadata: { facts: results.map(({ fact }) => fact) },
       };
     } catch (err: unknown) {
       const error = err as Error;

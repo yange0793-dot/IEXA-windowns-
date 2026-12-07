@@ -194,8 +194,6 @@ export class AgentLoop {
   private providerTurnContext: ProviderTurnContext = {};
   /** Durable per-session anchors supplied by the server after rehydration. */
   private sessionContext = '';
-  /** Current recall belongs only to provider requests, never durable history. */
-  private recalledMemory = '';
   /** Memory log handed to natural chat; its only app-supplied input. */
   private naturalMemory = '';
   /**
@@ -427,15 +425,12 @@ export class AgentLoop {
     this.sessionContextPlacement = placement === 'system' ? 'system' : 'message';
   }
 
-  setRecalledMemory(memory: string | null | undefined): void {
-    this.recalledMemory = typeof memory === 'string' ? memory.trim() : '';
-  }
-
   /**
    * What she has written down, handed to natural chat as its only companion.
    *
-   * Notes travel at the request tail, separately from her stable persona and
-   * durable history, so correction and forgetting do not rewrite the prefix.
+   * Her persona is the whole system prompt; the app contributes nothing else. The
+   * memory log is the one exception, because forgetting him is the one failure the
+   * persona cannot describe its way out of.
    */
   setNaturalMemory(memory: string | null | undefined): void {
     this.naturalMemory = typeof memory === 'string' ? memory.trim() : '';
@@ -731,7 +726,7 @@ export class AgentLoop {
       this.config.skillFragment, this.config.systemSkillFragment, this.config.pluginSystemFragment,
     ].filter(Boolean).join('\n\n');
     const personaPrompt = this.config.naturalChat === true
-      ? [NATURE_LOVE_PROMPT, naturalToolPrompt].filter(Boolean).join('\n\n')
+      ? [NATURE_LOVE_PROMPT, naturalToolPrompt, this.naturalMemory].filter(Boolean).join('\n\n')
       : baseSystemPrompt;
     // Prefix stability (prompt caching): indexes that drift between turns
     // (root-session anchors) must not sit in the system prompt — a changed
@@ -824,10 +819,6 @@ export class AgentLoop {
       // toolUse → toolResult → user, never a splice inside a step.
       this.drainPendingSteers();
       const messages = [...this.agentHistory];
-      const memory = this.config.naturalChat === true ? this.naturalMemory : this.recalledMemory;
-      // Changing request-only notes must never rewrite an earlier user message
-      // or the system prompt. Keep all completed tool pairs before this tail.
-      if (memory) messages.push({ role: 'user', parts: [{ type: 'text', text: memory }] });
 
       // A steer aborts only this completion, never the turn: the text already
       // said is kept, the partial answer is not executed, and the next loop

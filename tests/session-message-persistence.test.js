@@ -40,18 +40,16 @@ test('intentional transcript shrinking still persists', async () => {
   assert.equal(saved.length, 0);
 });
 
-test('memory evidence is queued only after transcript persistence succeeds', async () => {
+test('automatic sync starts only after transcript persistence succeeds', async () => {
   for (const failing of [true, false]) {
     const events = [];
     const prompt = { role: 'user', content: 'durable evidence', timestamp: 1 };
-    let queued;
     const context = {
       groupFileChanges: () => [], agentCache: new Map(),
       normalizeThinkingLevel: value => value, getThinkingLevel: () => 'medium',
       withSessionWrite: async (_id, action) => action(), loadMessages: () => [prompt],
       messageLimitFor: () => 2000,
       saveMessages: async () => { events.push('save'); if (failing) throw new Error('fixture disk write failed'); events.push('saved'); },
-      memoryForSession: () => ({ enqueue: async (_id, value) => { events.push('enqueue'); queued = value; } }),
       loadSessionStore: () => ({ sessions: [{ id: 'fixture' }] }), saveSessionStore() {}, saveSessionContext() {},
       automaticWebDAV: { request: () => events.push('sync') }, console,
     };
@@ -61,11 +59,9 @@ test('memory evidence is queued only after transcript persistence succeeds', asy
     if (failing) {
       await assert.rejects(call, /fixture disk write failed/);
       assert.deepEqual(events, ['save']);
-      assert.equal(queued, undefined);
     } else {
       await call;
-      assert.deepEqual(events, ['save', 'saved', 'enqueue', 'sync']);
-      assert.equal(queued[1].toolCalls[0].result.output, 'persisted tool evidence');
+      assert.deepEqual(events, ['save', 'saved', 'sync']);
     }
   }
 });

@@ -28,8 +28,6 @@ import { readMixRouterCodexSource, mergeMixRouterCodexAccounts } from './provide
 import { makeAgentTools } from './tools/ToolDefinitions';
 import { appSettingsToolDefinition } from './tools/AppSettingsTool';
 import { XIAONAN_MEMORY_TOOLS } from './xiaonan/MemoryTools';
-import { ManagedMemory } from './memory/ManagedMemory';
-import { ManagedMemoryStore } from './memory/ManagedMemoryStore';
 import { AutomaticSync } from './webdav/AutomaticSync';
 import { AgentLoopCallbacks, AgentToolDefinition, LLMUsage, ProviderConfig, ProviderType } from './providers/types';
 import { setConfigFile, loadConfig, saveConfig, testConnection, syncAll, listSyncConflicts, previewSyncConflict, resolveSyncConflict, WebDAVConfig } from './webdav-sync';
@@ -216,50 +214,11 @@ const MEMORY_DIR = path.join(WORKSPACE_DIR, '.iexa-memory');
  * using `.iexa-memory`; this path gets its own file set.
  */
 const NATURE_MEMORY_DIR = path.join(WORKSPACE_DIR, '.iexa-nature-memory');
-const managedMemories = new Map<string, ManagedMemory>();
 const automaticWebDAV = new AutomaticSync({
   enabled: () => { const config = loadConfig(); return config.enabled && config.autoSync && !!config.url; },
   sync: () => syncAll(loadConfig(), WORKSPACE_DIR, SESSIONS_DIR, SETTINGS_FILE, SESSIONS_FILE),
   onError: error => console.error('[iExA sync]', error.message),
 });
-
-function memoryForSession(sessionId: string, natural?: boolean): ManagedMemory {
-  const session = loadSessionStore().sessions.find(item => item.id === sessionId);
-  const root = (natural ?? session?.natural === true) ? NATURE_MEMORY_DIR : MEMORY_DIR;
-  let memory = managedMemories.get(root);
-  if (!memory) {
-    memory = new ManagedMemory(root, {
-      provider: (id, operation) => {
-        const profile = profileForSession(id);
-        if (!profile?.apiKey) return null;
-        const selected = loadSessionStore().sessions.find(item => item.id === id);
-        return ProviderFactory.create({ type: profile.provider as ProviderType, name: profile.provider,
-          model: profile.model, apiKey: profile.apiKey, userAgent: profile.userAgent,
-          baseURL: profile.baseURL || undefined, thinkingLevel: getThinkingLevel(),
-          reasoningLevels: profile.reasoningLevels,
-          fastMode: selected?.fastModeEnabled === true && profileSupportsFastMode(profile),
-          promptCacheKey: `iexa-memory:${crypto.createHash('sha256').update(root).digest('hex').slice(0, 16)}:${operation}`,
-          apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions' });
-      },
-      onUsage: (id, usage, operation) => {
-        const profile = profileForSession(id);
-        if (profile) recordTokenUsage(profile, usage);
-        try { new TraceStore(TRACES_DIR).append(id, [{ at: Date.now(), name: 'memory_provider_usage', data: { operation, model: profile?.model, ...usage } }]); }
-        catch (error) { console.error('[iExA memory trace]', (error as Error).message); }
-      },
-      onError: error => console.error('[iExA memory]', error.message),
-    });
-    managedMemories.set(root, memory);
-  }
-  return memory;
-}
-
-async function resumeManagedMemories(): Promise<void> {
-  for (const session of loadSessionStore().sessions) {
-    if (session.botId || !profileForSession(session.id)?.apiKey) continue;
-    await memoryForSession(session.id).enqueue(session.id, loadMessages(session.id));
-  }
-}
 
 /**
  * 记忆的归属说明，随笔记一起交给模型。
@@ -1396,9 +1355,6 @@ function lastCompleteExchange<T extends { role: string }>(messages: T[], exchang
 function loadRecentMemories(maxFiles = 999, maxChars = MAX_AUTO_MEMORY_CHARS, dir = MEMORY_DIR): string {
   try {
     if (!fs.existsSync(dir)) return '';
-    if (fs.existsSync(path.join(dir, 'managed-memory.json'))) {
-      return new ManagedMemoryStore(dir).list().map(fact => `[${fact.id} revision=${fact.revision}] ${fact.content}`).join('\n\n');
-    }
     const files = fs.readdirSync(dir)
       // SOUL already leads the system envelope; never duplicate it as historical memory.
       .filter((f) => f.endsWith('.md') && f.toLowerCase() !== 'soul.md')
@@ -2194,10 +2150,6 @@ async function saveSessionMessages(
     const trimmed = updatedMessages.length > keep ? updatedMessages.slice(updatedMessages.length - keep) : updatedMessages;
 
     await saveMessages(sessionId, trimmed);
-    if (!loadSessionStore().sessions.find(item => item.id === sessionId)?.botId && !status) {
-      try { await memoryForSession(sessionId).enqueue(sessionId, updatedMessages); }
-      catch (error) { console.error('[iExA memory] Could not queue persisted evidence:', (error as Error).message); }
-    }
 
     // The usage record is resolved inside saveSessionContext, which owns the file
     // format; keeping it out of this call keeps this function self-contained.
@@ -3816,12 +3768,6 @@ function createServer(auth: LocalApiAuth): http.Server {
           }
           const retainSelected = body.retainSelected !== false;
           const retained = messages.slice(0, messageIndex + (retainSelected ? 1 : 0));
-          const resettingSession = loadSessionStore().sessions.find(item => item.id === sessionId);
-          if (resettingSession && !resettingSession.botId) {
-            const memory = memoryForSession(sessionId);
-            await memory.enqueue(sessionId, messages);
-            await memory.drain(sessionId);
-          }
           cancelSessionAgent(sessionId);
           await saveMessages(sessionId, retained, { allowShrink: true });
           // The conversation just got shorter; its measured size is stale.
@@ -3871,12 +3817,6 @@ function createServer(auth: LocalApiAuth): http.Server {
         if (guard?.locked === true) {
           jsonReply(res, 403, { error: '会话已锁定，先解除锁定再删除。' });
           return;
-        }
-        if (guard && !guard.botId) {
-          const memory = memoryForSession(sid);
-          await memory.enqueue(sid, loadMessages(sid));
-          try { await memory.drain(sid); }
-          catch { throw new HttpError(409, '记忆提炼尚未完成，聊天记录已保留。请在记忆状态恢复后重试删除。'); }
         }
         promptPreviewStore.clear(sid);
         cancelSessionAgent(sid);
@@ -4130,14 +4070,10 @@ function createServer(auth: LocalApiAuth): http.Server {
           durableContext = loadSessionContext(sessionId);
         }
         // Auto-inject recent memories into durable context (跨会话记忆)
-        const recentMemories = botSession?.botId
-          ? loadRecentMemories(999, MAX_AUTO_MEMORY_CHARS, botStore.memoryDir(botSession.botId))
-          : await memoryForSession(sessionId, naturalTurnContext).recall(message, sessionId, requestController.signal);
+        const recentMemories = loadRecentMemories(999, MAX_AUTO_MEMORY_CHARS, naturalTurnContext ? NATURE_MEMORY_DIR : MEMORY_DIR);
         // 记忆是她的笔记本，里面写的「他」是用户。不点明的话，模型读到
         // 「他被酒店摆了一道」会当成自己的经历，用第一人称讲出来。
-        const memorySection = !botSession?.botId
-          ? naturalTurnContext && recentMemories ? `${NATURE_MEMORY_PREAMBLE}\n\n${recentMemories}` : recentMemories
-          : recentMemories
+        const memorySection = recentMemories
           ? naturalTurnContext
             ? `
 
@@ -4156,8 +4092,7 @@ ${recentMemories}
           agent.setSessionContext('');
           agent.setNaturalMemory(memorySection.trim());
         } else {
-          agent.setSessionContext(durableContext + getIDEContextForRoot(sessionProjectRoot(sessionId)));
-          agent.setRecalledMemory(memorySection);
+          agent.setSessionContext(durableContext + memorySection + getIDEContextForRoot(sessionProjectRoot(sessionId)));
         }
         // Restore Codex-style compaction summary (survives restarts)
         const persistedSummary = loadSessionSummary(sessionId);
@@ -5088,24 +5023,6 @@ ${recentMemories}
     }
 
     // ===== Context compaction ceiling (auto / 128K / 256K / 384K / 768K / 1M) =====
-    if (url.pathname === '/api/memory' || url.pathname === '/api/memory/sync') {
-      if (!desktopAuthenticated) throw new HttpError(403, '记忆管理仅限本机桌面会话。');
-      const body = req.method === 'GET' ? {} : JSON.parse(await readBody(req) || '{}');
-      const sessionId = String(url.searchParams.get('sessionId') || body.sessionId || loadSessionStore().activeSessionId || '');
-      const session = loadSessionStore().sessions.find(item => item.id === sessionId);
-      if (!session || session.botId) throw new HttpError(400, '请选择一个普通或自然聊天会话。');
-      const memory = memoryForSession(sessionId);
-      await memory.initialize();
-      if (url.pathname.endsWith('/sync') && req.method === 'POST') {
-        await memory.enqueue(sessionId, loadMessages(sessionId));
-        await memory.drain(sessionId);
-      } else if (req.method === 'DELETE') {
-        await memory.store.forget(String(body.id || ''), body.expectedRevision);
-      } else if (req.method !== 'GET') throw new HttpError(405, '请求方法无效。');
-      jsonReply(res, 200, { ...memory.status(), factsList: memory.store.list(), automatic: true, recall: 'lexical-and-model-semantic', recallLimit: null });
-      return;
-    }
-
     if (url.pathname === '/api/context-compaction') {
       if (req.method === 'GET') {
         jsonReply(res, 200, contextCompactionSettings());
@@ -5484,13 +5401,12 @@ export function startServer(port: number = PORT, autoOpen: boolean = true, host:
     serverAuth.set(srv, auth);
     srv.once('error', reject);
     srv.once('close', () => { taskScheduler.stop(); closeDesktopHelpers(); void terminalManager.shutdown(); void shellSessions.shutdown();
-      for (const memory of managedMemories.values()) memory.close(); managedMemories.clear(); automaticWebDAV.close(); });
+      automaticWebDAV.close(); });
     srv.listen(port, host, () => {
       const actualPort = typeof srv.address() === 'object' && srv.address() ? (srv.address() as { port: number }).port : port;
       if (!mobileBridge.isEnabled()) mobileBridge.setPort(0);
       localApiEndpoint = { baseUrl: `http://${host}:${actualPort}`, token: auth.token };
       taskScheduler.start();
-      void resumeManagedMemories().catch(error => console.error('[iExA memory] Startup recovery:', error.message));
       // Re-arm any natural-chat pulse that was running when the process last
       // stopped. Without this a restart silently ended the run until the user
       // happened to send another message.

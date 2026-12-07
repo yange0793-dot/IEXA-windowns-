@@ -267,18 +267,8 @@ export class ToolRuntime {
         }
         if (definition.name === 'web_search') return this.webSearch.search(String(args.query || ''), Number(args.limit) || 8, Number(args.recency_days) || undefined, context.signal);
         if (definition.name === 'browser_fetch') return this.browser.fetch(String(args.url || ''), Number(args.max_length) || 25000, context.signal);
-        if (definition.name === 'memory_write') return this.memory.writeMemory(String(args.content || ''), {
-          operation: args.operation as 'save' | 'forget' | undefined,
-          factId: args.fact_id as string | undefined,
-          expectedRevision: args.expected_revision as number | undefined,
-          key: args.key as string | undefined,
-          kind: args.kind as 'fact' | 'preference' | 'procedure' | 'lesson' | undefined,
-          aliases: args.aliases as string[] | undefined,
-          sourceQuote: args.source_quote as string | undefined,
-          sessionId: context.sessionId,
-          messageId: context.toolCallId,
-        });
-        if (definition.name === 'memory_get') return this.memory.getMemory(String(args.keywords || ''), args.limit as number | undefined);
+        if (definition.name === 'memory_write') return this.memory.writeMemory(String(args.content || ''));
+        if (definition.name === 'memory_get') return this.memory.getMemory(String(args.keywords || ''), Number(args.limit) || 20);
         if (definition.name === 'grep') return this.search.grep(args, this.config.workspaceDir, this.pathPolicy(), context.signal);
         if (definition.name === 'glob') return this.search.glob(args, this.config.workspaceDir, this.pathPolicy(), context.signal);
         if (definition.name === 'shell_session') return this.config.shellSessions!.execute(String(args.action || 'list'), args, context.sessionId, context.signal, context.workspaceDir);

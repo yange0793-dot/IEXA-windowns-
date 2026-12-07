@@ -205,7 +205,6 @@ export class AgentRuntime {
   grantPermission(toolName: string): void { this.tools.grantPermission(this.config.sessionId, toolName); }
   setPermissionMode(mode: PermissionMode): void { this.permissionMode = mode; this.tools.setPermissionMode(mode); if (!this.config.subAgentTree) this.subAgents?.setPermissionMode(mode); }
   setSessionContext(value: string | null | undefined, placement?: 'message' | 'system'): void { this.loop.setSessionContext(value, placement); }
-  setRecalledMemory(value: string | null | undefined): void { this.loop.setRecalledMemory(value); }
   setNaturalMemory(value: string | null | undefined): void { this.loop.setNaturalMemory(value); }
   setCompactorSummary(value: string | null | undefined): void { this.loop.setCompactorSummary(value); }
   restoreContextUsage(usedTokens: number): void { this.loop.restoreContextUsage(usedTokens); }
