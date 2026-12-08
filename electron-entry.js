@@ -166,6 +166,9 @@ ipcMain.handle = (channel, handler) => registerHandle(channel, (event, ...args) 
   if (!trustedSender(event)) throw new Error('Untrusted IPC sender');
   return handler(event, ...args);
 });
+if (process.platform === 'darwin') {
+  require('./resources/mac-speech.cjs').installMacSpeech({ ipcMain, app, root: __dirname });
+}
 function secureNavigation(win, trustedPage) {
   win.webContents.on('will-navigate', (event, target) => {
     try { const url = new URL(target); if (url.origin === `http://${LOOPBACK_HOST}:${PORT}` && trustedPage.includes(url.pathname)) return; } catch {}
@@ -1135,6 +1138,23 @@ function installDisplayMediaHandler() {
     }
   }, { useSystemPicker: false });
 }
+
+ipcMain.handle('iexa:capture-image', async () => {
+  const source = await pickCaptureSource();
+  if (!source) return null;
+  const displays = screen.getAllDisplays();
+  const size = {
+    width: Math.max(...displays.map(display => Math.ceil(display.size.width * display.scaleFactor))),
+    height: Math.max(...displays.map(display => Math.ceil(display.size.height * display.scaleFactor))),
+  };
+  const sources = await desktopCapturer.getSources({
+    types: [source.id.startsWith('screen:') ? 'screen' : 'window'],
+    thumbnailSize: size,
+  });
+  const image = sources.find(item => item.id === source.id)?.thumbnail;
+  if (!image || image.isEmpty()) throw Error('The selected capture surface is unavailable.');
+  return image.toDataURL();
+});
 
 // ---- App Lifecycle ----
 // Scope Chromium cookies/cache to the same explicit workspace as the backend.

@@ -29,6 +29,7 @@ export declare class NetworkPolicy {
     private readonly hooks;
     constructor(hooks?: NetworkHooks);
     private verify;
+    private resolvePublic;
     /** Compatibility validation only. Use fetch() to bind validation to transport. */
     assertAllowed(input: string): Promise<URL>;
     /** One DNS verification per hop, pinned lookup, normal TLS validation and no pooled sockets. */

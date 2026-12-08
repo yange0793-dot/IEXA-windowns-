@@ -5609,6 +5609,17 @@ function startServer(port = PORT, autoOpen = true, host = '127.0.0.1', options =
                 mobileBridge.setPort(0);
             localApiEndpoint = { baseUrl: `http://${host}:${actualPort}`, token: auth.token };
             taskScheduler.start();
+            for (const config of mcpManager.list().filter((item) => item.enabled)) {
+                void mcpManager.connect(config.id).then((server) => {
+                    if (server.status === 'connected') {
+                        invalidateAllAgentsForNextTurn();
+                        console.log(`[iExA] MCP ${server.name}: ${server.tools.length} tools connected`);
+                    }
+                    else {
+                        console.error(`[iExA] MCP ${server.name}: ${server.error || server.status}`);
+                    }
+                });
+            }
             // Re-arm any natural-chat pulse that was running when the process last
             // stopped. Without this a restart silently ended the run until the user
             // happened to send another message.

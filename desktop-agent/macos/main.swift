@@ -31,6 +31,13 @@ func requireAX() throws {
         try fail("Enable IEXA in System Settings > Privacy & Security > Accessibility, then retry the observation.")
     }
 }
+func focusedApplicationPid() -> pid_t? {
+    guard let raw = attribute(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute),
+          CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(unsafeBitCast(raw, to: AXUIElement.self), &pid) == .success else { return nil }
+    return pid
+}
 
 struct Window {
     let id: Int
@@ -120,7 +127,7 @@ func capture(_ window: Window, _ includeOcr: Bool) -> (Data?, Object?, [Object])
           let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.id), [.boundsIgnoreFraming, .bestResolution]) else { return (nil, nil, []) }
     let bitmap = NSBitmapImageRep(cgImage: image)
     guard let data = bitmap.representation(using: .png, properties: [:]) else { return (nil, nil, []) }
-    let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
+    let foreground = focusedApplicationPid() == window.pid
     let frame: Object = ["width": image.width, "height": image.height, "capturedAt": Date().timeIntervalSince1970 * 1000,
                          "trust": foreground ? "foreground" : "background", "hash": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()]
     var ocr: [Object] = []
@@ -146,7 +153,7 @@ func choose(_ args: Object) throws -> Window {
     var target = args
     if number(args, "handle") == 0, number(args, "pid") == 0, args["process"] == nil, args["window"] == nil {
         if let window = bound { target["handle"] = window.id }
-        else if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { target["pid"] = pid }
+        else if let pid = focusedApplicationPid() { target["pid"] = pid }
     }
     let found = windows(target)
     guard found.count == 1 else { try fail("Window target matched \(found.count) windows. Use an exact handle from list_windows.") }
@@ -154,7 +161,7 @@ func choose(_ args: Object) throws -> Window {
 }
 func state() throws -> Object {
     guard let window = bound, let current = windows(["handle": window.id, "includeHidden": true]).first else { try fail("Bound window closed. List windows and observe again.") }
-    let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == current.pid
+    let foreground = focusedApplicationPid() == current.pid
     return ["handle": current.id, "pid": current.pid, "observationToken": token,
             "foreground": foreground, "geometryChanged": current.rect != observedRect, "actualForeground": windows().first?.json ?? [:]]
 }
@@ -346,7 +353,7 @@ func execute(_ args: Object) throws -> Object {
         }
         guard status == .success else { try fail("Accessibility operation failed (\(status.rawValue)); observe before retrying.") }
         pause(80)
-        return ["inputCompleted": true, "foregroundVerified": NSWorkspace.shared.frontmostApplication?.processIdentifier == bound?.pid, "method": action == "click_element" ? "AXPress" : "AXValue"]
+        return ["inputCompleted": true, "foregroundVerified": focusedApplicationPid() == bound?.pid, "method": action == "click_element" ? "AXPress" : "AXValue"]
     case "minimize":
         try requireAX()
         let root = try axWindow(choose(args))
@@ -375,7 +382,7 @@ func execute(_ args: Object) throws -> Object {
         try requireAX()
         try physicalInput(args)
         pause(80)
-        return ["inputCompleted": true, "foregroundVerified": NSWorkspace.shared.frontmostApplication?.processIdentifier == bound?.pid, "method": "CoreGraphics"]
+        return ["inputCompleted": true, "foregroundVerified": focusedApplicationPid() == bound?.pid, "method": "CoreGraphics"]
     default: try fail("Unsupported macOS desktop action: \(action)")
     }
 }

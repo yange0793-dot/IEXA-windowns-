@@ -376,6 +376,20 @@
 
   async function start() {
     if (session) return;
+    if (window.iexaDesktop?.captureImage) {
+      try {
+        const dataUrl = await window.iexaDesktop.captureImage();
+        if (dataUrl) {
+          const image = new Image();
+          image.src = dataUrl;
+          await image.decode();
+          mountOverlay(await createImageBitmap(image));
+        }
+      } catch (error) {
+        if (typeof addError === 'function') addError(`截图失败：${error?.message || error}`);
+      }
+      return;
+    }
     if (!navigator.mediaDevices?.getDisplayMedia) {
       if (typeof addError === 'function') addError('当前环境不支持截图，请使用桌面版或新版浏览器。');
       return;

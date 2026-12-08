@@ -1271,7 +1271,24 @@ chatInput.addEventListener('keydown', (e) => {
 // Native streaming speech input: explicit lifecycle prevents stuck starts/stops.
 (() => {
   let recognition = null, voiceState = 'idle', baseText = '', interimText = '', internalUpdate = false, stopTimer = null, startSequence = 0;
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const nativeSpeech = window.iexaDesktop?.speechStart ? window.iexaDesktop : null;
+  const SpeechRecognition = nativeSpeech ? class {
+    constructor() {
+      this.unsubscribe = nativeSpeech.onSpeechEvent(event => {
+        if (event.type === 'start') this.onstart?.();
+        if (event.type === 'end') this.onend?.();
+        if (event.type === 'error') this.onerror?.({ error: event.error });
+        if (event.type === 'result') {
+          const result = [{ transcript: event.text }];
+          result.isFinal = event.final;
+          this.onresult?.({ resultIndex: 0, results: [result] });
+        }
+      });
+    }
+    start() { return nativeSpeech.speechStart(this.lang).catch(error => this.onerror?.({ error: error.message })); }
+    stop() { return nativeSpeech.speechStop(false); }
+    abort() { return nativeSpeech.speechStop(true); }
+  } : window.SpeechRecognition || window.webkitSpeechRecognition;
   const setVoiceState = (state, message) => {
     voiceState = state;
     if (!voiceBtn) return;
@@ -1292,7 +1309,7 @@ chatInput.addEventListener('keydown', (e) => {
     if (voiceState === 'listening' || voiceState === 'starting') {
       ++startSequence; setVoiceState('stopping', '正在停止语音输入');
       try { recognition.stop(); } catch {}
-      stopTimer = setTimeout(() => { try { recognition.abort(); } catch {} chatInput.classList.remove('is-voice-live'); setVoiceState('idle', '语音输入已停止'); }, 700);
+      stopTimer = setTimeout(() => { try { recognition.abort(); } catch {} chatInput.classList.remove('is-voice-live'); setVoiceState('idle', '语音输入已停止'); }, nativeSpeech ? 3500 : 700);
       return;
     }
     if (voiceState === 'stopping') return;
@@ -1308,7 +1325,7 @@ chatInput.addEventListener('keydown', (e) => {
     }
     try { recognition.start(); } catch { setVoiceState('error', '语音输入启动失败'); }
   });
-  window.addEventListener('beforeunload', () => { ++startSequence; try { recognition.abort(); } catch {} });
+  window.addEventListener('beforeunload', () => { ++startSequence; try { recognition.abort(); recognition.unsubscribe?.(); } catch {} });
 })();
 
 sendBtn.addEventListener('click', sendMessage);

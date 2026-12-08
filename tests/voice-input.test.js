@@ -45,7 +45,7 @@ function voiceHarness(t, options = {}) {
   const input = window.document.getElementById('chatInput');
   const status = window.document.getElementById('status');
   const timers = new Map();
-  let timerId = 0, engine;
+  let timerId = 0, engine, nativeEvent;
   window.setTimeout = callback => { const id = ++timerId; timers.set(id, callback); return id; };
   window.clearTimeout = id => timers.delete(id);
   window.SpeechRecognition = class {
@@ -54,6 +54,14 @@ function voiceHarness(t, options = {}) {
     stop() { this.stops++; }
     abort() { this.aborts++; }
   };
+  if (options.native) {
+    engine = { starts: 0, stops: 0, aborts: 0 };
+    window.iexaDesktop = {
+      speechStart: async () => { engine.starts++; },
+      speechStop: async abort => { if (abort) engine.aborts++; else engine.stops++; },
+      onSpeechEvent: callback => { nativeEvent = callback; return () => { nativeEvent = undefined; }; },
+    };
+  }
   Object.defineProperty(window.navigator, 'permissions', {
     configurable: true,
     value: options.noPermissions ? undefined : { query: options.query || (async () => ({ state: 'granted' })) },
@@ -65,12 +73,32 @@ function voiceHarness(t, options = {}) {
   });
   vm.runInContext(source.slice(start, end), dom.getInternalVMContext(), { filename: 'app.js:voice-input' });
   return {
-    window, button, input, status, engine, timers,
+    window, button, input, status, engine, timers, emitNative: event => nativeEvent?.(event),
     runTimeouts() { const pending = [...timers.values()]; timers.clear(); for (const callback of pending) callback(); },
   };
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('native macOS speech preserves the draft and replaces partial text before finalizing', async t => {
+  const h = voiceHarness(t, { native: true });
+  h.input.value = 'Existing draft';
+  h.button.click();
+  await settle();
+  assert.equal(h.engine.starts, 1);
+  h.emitNative({ type: 'start' });
+  h.emitNative({ type: 'result', text: 'partial', final: false });
+  assert.equal(h.input.value, 'Existing draft partial');
+  h.emitNative({ type: 'result', text: 'complete words', final: false });
+  assert.equal(h.input.value, 'Existing draft complete words');
+  h.button.click();
+  assert.equal(h.engine.stops, 1);
+  h.emitNative({ type: 'result', text: 'complete words', final: true });
+  h.emitNative({ type: 'end' });
+  assert.equal(h.input.value, 'Existing draft complete words');
+  assert.equal(h.button.dataset.voiceState, 'idle');
+  assert.equal(h.timers.size, 0);
+});
 
 test('an actually denied microphone permission prevents recognition startup and remains visible after end', async t => {
   const queried = [];

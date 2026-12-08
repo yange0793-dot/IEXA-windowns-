@@ -141,6 +141,31 @@ test('grep accepts a single file target', async (t) => {
   assert.match(result.output, /^solo\.txt:2: beta$/m);
 });
 
+test('subdirectory searches preserve workspace-relative patterns, paths and root ignore rules', async (t) => {
+  const { root, tools } = fixture(t);
+  write(root, 'src/main.ts', 'needle');
+  write(root, 'src/nested/helper.ts', 'needle');
+  write(root, 'src/excluded.ts', 'needle');
+  write(root, 'src/ignored/generated.ts', 'needle');
+  write(root, '.gitignore', '/src/excluded.ts\n/src/ignored/\n');
+
+  const glob = await tools.glob({ path: 'src', pattern: 'src/**/*.ts' }, root, {});
+  assert.equal(glob.success, true, glob.output);
+  assert.match(glob.output, /^src\/main\.ts$/m);
+  assert.match(glob.output, /^src\/nested\/helper\.ts$/m);
+  assert.doesNotMatch(glob.output, /excluded|generated/);
+
+  const filtered = await tools.grep({ path: 'src', pattern: 'needle', glob: 'src/**/*.ts' }, root, {});
+  assert.equal(filtered.success, true, filtered.output);
+  assert.match(filtered.output, /^src\/main\.ts:1: needle$/m);
+  assert.match(filtered.output, /^src\/nested\/helper\.ts:1: needle$/m);
+  assert.doesNotMatch(filtered.output, /excluded|generated/);
+
+  const unfiltered = await tools.grep({ path: 'src', pattern: 'needle' }, root, {});
+  assert.match(unfiltered.output, /^src\/main\.ts:1: needle$/m);
+  assert.doesNotMatch(unfiltered.output, /excluded|generated/);
+});
+
 test('glob lists matching files, honours .gitignore and caps the result set', async (t) => {
   const { root, tools } = fixture(t);
   write(root, 'src/a.ts', 'a');

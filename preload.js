@@ -54,6 +54,17 @@ const ide = {
 
 contextBridge.exposeInMainWorld('iexaDesktop', {
   platform: process.platform,
+  ...(process.platform === 'darwin' ? {
+    captureImage: () => ipcRenderer.invoke('iexa:capture-image'),
+    speechStart: locale => ipcRenderer.invoke('iexa:speech-start', locale),
+    speechStop: abort => ipcRenderer.invoke('iexa:speech-stop', Boolean(abort)),
+    onSpeechEvent: callback => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('iexa:speech-event', listener);
+      return () => ipcRenderer.removeListener('iexa:speech-event', listener);
+    },
+  } : {}),
   ide,
   initialAppearance: ipcRenderer.sendSync('iexa:get-initial-appearance'),
   initialWindowState: ipcRenderer.sendSync('iexa:get-window-state'),

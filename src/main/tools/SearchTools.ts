@@ -130,7 +130,11 @@ function skippedFile(name: string): boolean {
 
 interface WalkEntry { absolute: string; relative: string; mtimeMs: number }
 
-async function* walkFiles(root: string, signal: AbortSignal, ignore: IgnoreMatcher): AsyncGenerator<WalkEntry> {
+async function* walkFiles(root: string, workspaceDir: string, signal: AbortSignal, ignore: IgnoreMatcher): AsyncGenerator<WalkEntry> {
+  const workspace = await fs.realpath(workspaceDir);
+  const scope = path.relative(workspace, root);
+  // Narrowing the walk must keep patterns and root .gitignore workspace-relative.
+  const relativeRoot = scope !== '..' && !scope.startsWith(`..${path.sep}`) && !path.isAbsolute(scope) ? workspace : root;
   const pending: Array<{ directory: string; depth: number }> = [{ directory: root, depth: 0 }];
   let directories = 1;
   let files = 0;
@@ -150,7 +154,7 @@ async function* walkFiles(root: string, signal: AbortSignal, ignore: IgnoreMatch
         entries++;
         if (entry.isSymbolicLink()) continue;
         const absolute = path.join(directory, entry.name);
-        const relative = path.relative(root, absolute).split(path.sep).join('/');
+        const relative = path.relative(relativeRoot, absolute).split(path.sep).join('/');
         if (entry.isDirectory()) {
           if (depth >= MAX_DEPTH || directories >= MAX_DIRECTORIES) continue;
           if (SKIP_DIRECTORIES.has(entry.name.toLowerCase())) continue;
@@ -278,7 +282,7 @@ export class SearchTools {
     } else {
         const ignore = await loadGitignore(workspaceDir);
         const batch: Array<Promise<void>> = [];
-        for await (const entry of walkFiles(root, combined, ignore)) {
+        for await (const entry of walkFiles(root, workspaceDir, combined, ignore)) {
           batch.push(consider(entry.absolute, entry.relative));
           if (batch.length >= CONCURRENCY) { await Promise.all(batch); batch.length = 0; }
           if (matches.length >= limit) { truncated = true; break; }
@@ -339,7 +343,7 @@ export class SearchTools {
       const timer = setTimeout(() => controller.abort(), 120_000);
       const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       try {
-        for await (const entry of walkFiles(root, combined, ignore)) {
+        for await (const entry of walkFiles(root, workspaceDir, combined, ignore)) {
           scanned++;
           if (matcher.test(entry.relative)) {
             found.push(entry);

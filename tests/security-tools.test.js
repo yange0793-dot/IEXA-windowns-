@@ -285,6 +285,7 @@ test('HTTPS pins the verified address without a second DNS lookup and retains TL
   assert.equal(url.hostname, 'example.test'); assert.equal(options.servername, 'example.test');
   assert.equal(options.rejectUnauthorized, true); assert.equal(options.agent, false);
   assert.equal(options.headers['Accept-Encoding'], 'identity');
+  assert.equal(options.headers.Connection, 'keep-alive', 'the one-use agent still closes locally after a complete response');
   options.lookup('example.test', {}, (err, address, family) => { assert.equal(err, null); assert.equal(address, '93.184.216.34'); assert.equal(family, 4); });
   options.lookup('example.test', { all: true }, (err, records) => { assert.equal(err, null); assert.deepEqual(records, [{ address: '93.184.216.34', family: 4 }]); });
   assert.equal(dns.length, 1);
@@ -417,4 +418,124 @@ test('DNS failures and malformed resolver addresses fail closed before transport
   const invalid = networkFixture([], () => [{ address: 'invalid', family: 4 }]);
   await assert.rejects(invalid.policy.fetch('https://fixture.test'), code('SSRF_PRIVATE'));
   assert.equal(failed.calls.length + invalid.calls.length, 0);
+});
+
+const dnsJson = (answers, extra = {}) => ({
+  headers: { 'content-type': 'application/dns-json' },
+  chunks: [Buffer.from(JSON.stringify({
+    Status: 0,
+    Answer: answers.map(([type, data]) => ({ type, data })),
+    ...extra,
+  }))],
+});
+const fakeIpLookup = () => [{ address: '198.18.0.24', family: 4 }];
+
+test('fake-IP-only DNS uses fixed public DoH then pins the validated target with normal TLS', async () => {
+  const f = networkFixture([
+    dnsJson([[5, 'canonical.example.test.'], [1, '93.184.216.34']]),
+    {},
+  ], () => [{ address: '198.18.0.24', family: 4 }, { address: '::ffff:198.19.0.8', family: 6 }]);
+  const response = await f.policy.fetch('https://example.test/page');
+  assert.equal(response.body.toString(), 'fixture body');
+  assert.deepEqual(f.dns, ['example.test'], 'DoH uses a literal public IP without another system lookup');
+  assert.equal(f.calls.length, 2);
+  const [resolver, target] = f.calls;
+  assert.equal(resolver.url.hostname, '1.1.1.1');
+  assert.equal(resolver.url.pathname, '/dns-query');
+  assert.equal(resolver.url.searchParams.get('name'), 'example.test');
+  assert.equal(resolver.url.searchParams.get('type'), '1');
+  assert.equal(resolver.options.headers.Accept, 'application/dns-json');
+  assert.equal(resolver.options.rejectUnauthorized, true);
+  assert.equal(target.url.hostname, 'example.test');
+  assert.equal(target.options.servername, 'example.test');
+  assert.equal(target.options.rejectUnauthorized, true);
+  target.options.lookup('example.test', { all: true }, (err, addresses) => {
+    assert.equal(err, null);
+    assert.deepEqual(addresses, [{ address: '93.184.216.34', family: 4 }]);
+  });
+});
+
+test('fake-IP compatibility does not authorize literals or mixed public/private DNS', async () => {
+  const literals = networkFixture([], fakeIpLookup);
+  for (const url of ['https://198.18.0.24/', 'https://198.19.255.254/', 'https://[::ffff:198.18.0.24]/']) {
+    await assert.rejects(literals.policy.fetch(url), code('SSRF_PRIVATE'));
+  }
+  assert.equal(literals.dns.length + literals.calls.length, 0);
+  for (const other of ['93.184.216.34', '10.0.0.1', '127.0.0.1', '192.168.1.1']) {
+    const mixed = networkFixture([], () => [...fakeIpLookup(), { address: other, family: 4 }]);
+    await assert.rejects(mixed.policy.fetch('https://example.test'), code('SSRF_PRIVATE'));
+    assert.equal(mixed.calls.length, 0);
+  }
+});
+
+test('public DNS answers after fake-IP resolution still reject private and malformed addresses', async () => {
+  for (const address of ['127.0.0.1', '10.0.0.1', '198.18.0.24']) {
+    const f = networkFixture([dnsJson([[1, '93.184.216.34'], [1, address]])], fakeIpLookup);
+    await assert.rejects(f.policy.fetch('https://example.test'), code('SSRF_PRIVATE'));
+    assert.equal(f.calls.length, 1, 'only the resolver may be contacted');
+  }
+  const malformed = networkFixture([dnsJson([[1, 'not-an-ip']])], fakeIpLookup);
+  await assert.rejects(malformed.policy.fetch('https://example.test'), code('DNS_PUBLIC_FAILED'));
+  assert.equal(malformed.calls.length, 1);
+});
+
+test('fake-IP resolution handles IPv6-only public DNS without accepting private IPv6', async () => {
+  const f = networkFixture([dnsJson([]), dnsJson([[28, '2606:4700:4700::1111']]), {}], fakeIpLookup);
+  await f.policy.fetch('https://ipv6.example.test');
+  assert.deepEqual(f.calls.slice(0, 2).map(call => call.url.searchParams.get('type')), ['1', '28']);
+  f.calls[2].options.lookup('ipv6.example.test', {}, (err, address, family) => {
+    assert.equal(err, null);
+    assert.equal(address, '2606:4700:4700:0:0:0:0:1111');
+    assert.equal(family, 6);
+  });
+  const privateIp = networkFixture([dnsJson([]), dnsJson([[28, '::1']])], fakeIpLookup);
+  await assert.rejects(privateIp.policy.fetch('https://ipv6.example.test'), code('SSRF_PRIVATE'));
+  assert.equal(privateIp.calls.length, 2);
+});
+
+test('public DNS failures stay visible and never redirect or connect to the target', async () => {
+  for (const spec of [
+    { status: 503 },
+    { chunks: [Buffer.from('not JSON')] },
+    dnsJson([], { Status: 3 }),
+    dnsJson([[1, '93.184.216.34']], { TC: true }),
+    dnsJson([], { Answer: 'invalid' }),
+  ]) {
+    const f = networkFixture([spec], fakeIpLookup);
+    await assert.rejects(f.policy.fetch('https://example.test'), code('DNS_PUBLIC_FAILED'));
+    assert.equal(f.calls.length, 1);
+  }
+  const redirect = networkFixture([{ status: 302, headers: { location: 'https://resolver.example.test/dns-query' } }], fakeIpLookup);
+  await assert.rejects(redirect.policy.fetch('https://example.test'), code('REDIRECT_LIMIT'));
+  assert.equal(redirect.calls.length, 1);
+  const empty = networkFixture([dnsJson([]), dnsJson([])], fakeIpLookup);
+  await assert.rejects(empty.policy.fetch('https://example.test'), code('DNS_PUBLIC_FAILED'));
+  assert.equal(empty.calls.length, 2);
+});
+
+test('fake-IP public DNS obeys the parent deadline and cancellation', async () => {
+  const timed = networkFixture([{ stall: true }], fakeIpLookup);
+  await assert.rejects(timed.policy.fetch('https://example.test', { timeoutMs: 20 }), code('NETWORK_TIMEOUT'));
+  assert.equal(timed.calls.length, 1);
+  assert.equal(timed.calls[0].request.destroyed, true);
+
+  const cancelled = networkFixture([{ stall: true }], fakeIpLookup);
+  const controller = new AbortController();
+  const pending = cancelled.policy.fetch('https://example.test', { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort(new Error('cancel public DNS'));
+  await assert.rejects(pending, /cancel public DNS/);
+  assert.equal(cancelled.calls.length, 1);
+  assert.equal(cancelled.calls[0].request.destroyed, true);
+});
+
+test('redirects revalidate public DNS after fake-IP resolution', async () => {
+  const f = networkFixture([
+    dnsJson([[1, '93.184.216.34']]),
+    { status: 302, headers: { location: '/next' } },
+    dnsJson([[1, '127.0.0.1']]),
+  ], fakeIpLookup);
+  await assert.rejects(f.policy.fetch('https://example.test/start'), code('SSRF_PRIVATE'));
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.dns, ['example.test', 'example.test']);
 });

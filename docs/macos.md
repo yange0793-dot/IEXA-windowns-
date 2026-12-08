@@ -18,7 +18,7 @@ and open it. Existing application data stays under
 
 The preparation step reuses the pinned official Electron runtime, the working
 node-pty prebuild, portable upstream JavaScript, Pyright, and an official Ruff
-wheel. It compiles the Swift desktop bridge and eight adapted TypeScript
+wheel. It compiles the Swift desktop bridge and the adapted TypeScript
 modules. A node-pty rebuild runs only if its prebuild fails under Electron.
 Downloaded tools are checked against their pinned manifests or official hashes.
 
@@ -30,6 +30,22 @@ Downloaded tools are checked against their pinned manifests or official hashes.
 - Windows isolated desktops are unavailable on macOS.
 - The application includes native macOS menus and Command shortcuts.
 - Windows-only automatic updates are disabled for this macOS package.
+- Enabled MCP servers reconnect when the application starts.
+- macOS voice input uses the system Speech framework and on-device recognition
+  when available. The first use requests microphone and speech permissions.
+- Screenshot annotation uses a native window or screen capture on macOS.
+- Local ad-hoc signing keeps a stable designated application identifier so
+  rebuilding does not change the identity used for subsequent privacy grants.
+
+For read-aloud audio, install its pinned Python dependency once:
+
+```sh
+node scripts/install-macos-speech.cjs
+```
+
+This creates a dedicated environment under the application workspace. A custom
+workspace can be supplied as the script's first argument. The application
+automatically uses that environment; `IEXA_TTS_PYTHON` remains an explicit override.
 
 Enable IEXA in System Settings > Privacy & Security > Accessibility and Screen
 Recording before using desktop control. Permissions granted to a terminal do

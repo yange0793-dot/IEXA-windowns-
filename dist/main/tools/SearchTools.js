@@ -165,7 +165,11 @@ async function loadGitignore(root) {
 function skippedFile(name) {
     return SKIP_FILE_PATTERNS.some((pattern) => pattern.test(name));
 }
-async function* walkFiles(root, signal, ignore) {
+async function* walkFiles(root, workspaceDir, signal, ignore) {
+    const workspace = await fs.realpath(workspaceDir);
+    const scope = path.relative(workspace, root);
+    // Narrowing the walk must keep patterns and root .gitignore workspace-relative.
+    const relativeRoot = scope !== '..' && !scope.startsWith(`..${path.sep}`) && !path.isAbsolute(scope) ? workspace : root;
     const pending = [{ directory: root, depth: 0 }];
     let directories = 1;
     let files = 0;
@@ -192,7 +196,7 @@ async function* walkFiles(root, signal, ignore) {
                 if (entry.isSymbolicLink())
                     continue;
                 const absolute = path.join(directory, entry.name);
-                const relative = path.relative(root, absolute).split(path.sep).join('/');
+                const relative = path.relative(relativeRoot, absolute).split(path.sep).join('/');
                 if (entry.isDirectory()) {
                     if (depth >= MAX_DEPTH || directories >= MAX_DIRECTORIES)
                         continue;
@@ -365,7 +369,7 @@ class SearchTools {
             else {
                 const ignore = await loadGitignore(workspaceDir);
                 const batch = [];
-                for await (const entry of walkFiles(root, combined, ignore)) {
+                for await (const entry of walkFiles(root, workspaceDir, combined, ignore)) {
                     batch.push(consider(entry.absolute, entry.relative));
                     if (batch.length >= CONCURRENCY) {
                         await Promise.all(batch);
@@ -441,7 +445,7 @@ class SearchTools {
             const timer = setTimeout(() => controller.abort(), 120_000);
             const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
             try {
-                for await (const entry of walkFiles(root, combined, ignore)) {
+                for await (const entry of walkFiles(root, workspaceDir, combined, ignore)) {
                     scanned++;
                     if (matcher.test(entry.relative)) {
                         found.push(entry);

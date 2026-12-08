@@ -32,6 +32,7 @@ for (const [key, value] of Object.entries({
   CFBundleExecutable: 'IEXA', CFBundleName: 'IEXA', CFBundleDisplayName: 'IEXA',
   CFBundleIdentifier: 'app.IEXA.desktop', CFBundleShortVersionString: pkg.version, CFBundleVersion: pkg.version,
   NSMicrophoneUsageDescription: 'IEXA uses the microphone when you choose voice input.',
+  NSSpeechRecognitionUsageDescription: 'IEXA transcribes speech when you choose voice input.',
   NSScreenCaptureUsageDescription: 'IEXA captures the selected screen or window for desktop tasks.',
   NSAppleEventsUsageDescription: 'IEXA operates applications for desktop tasks you request.',
 })) {
@@ -49,6 +50,9 @@ for (const size of [16, 32, 128, 256, 512]) {
 }
 run('/usr/bin/iconutil', ['-c', 'icns', iconset, '-o', path.join(contents, 'Resources/electron.icns')]);
 fs.rmSync(iconset, { recursive: true });
-run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', '--identifier', 'app.IEXA.desktop', app]);
+// Ad-hoc signatures otherwise use a changing cdhash as the designated identity,
+// invalidating the user's privacy grants after every local rebuild.
+run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', '--identifier', 'app.IEXA.desktop',
+  '--requirements', '=designated => identifier "app.IEXA.desktop"', app]);
 run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
 console.log(`Packaged ${app} with ${count} existing production packages and the official prebuilt Electron runtime.`);

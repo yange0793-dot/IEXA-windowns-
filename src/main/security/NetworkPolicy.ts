@@ -32,6 +32,11 @@ export function normalizeIp(address: string): string {
   return words.map((word) => word.toString(16)).join(':');
 }
 
+function isFakeIp(address: string): boolean {
+  try { return /^198\.(?:18|19)\.\d+\.\d+$/.test(normalizeIp(address)); }
+  catch { return false; }
+}
+
 /** Conservative global-unicast allow policy; special-purpose ranges fail closed. */
 export function isPublicIp(address: string): boolean {
   let normalized: string;
@@ -89,11 +94,42 @@ export class NetworkPolicy {
         if (signal?.aborted) throw abortReason(signal);
         throw error('DNS_FAILED', 'Target DNS verification failed.');
       }
+      if (records.length && records.every(record => isFakeIp(record.address))) {
+        records = await this.resolvePublic(host, signal);
+      }
     }
     if (!records.length || records.some((record) => !isPublicIp(record.address))) throw error('SSRF_PRIVATE', 'Target resolves to a nonpublic address.');
     const addresses = records.map((record) => { const address = normalizeIp(record.address); return { address, family: net.isIP(address) }; })
       .filter((record, index, all) => all.findIndex((candidate) => candidate.address === record.address && candidate.family === record.family) === index);
     return { url, addresses };
+  }
+
+  private async resolvePublic(host: string, signal?: AbortSignal): Promise<readonly Address[]> {
+    // Fake-IP DNS is a local routing hint, never an address we authorize.
+    // Bootstrap over a fixed public IP whose certificate is still validated.
+    for (const [type, family] of [[1, 4], [28, 6]] as const) {
+      const response = await this.fetch(`https://1.1.1.1/dns-query?name=${encodeURIComponent(host)}&type=${type}`, {
+        signal, timeoutMs: 8000, maxBytes: 64 * 1024, maxRedirects: 0,
+        headers: { Accept: 'application/dns-json' },
+      });
+      if (response.status !== 200) throw error('DNS_PUBLIC_FAILED', `Public DNS lookup after fake-IP resolution returned HTTP ${response.status}.`);
+      let answer: { Status?: number; TC?: boolean; Answer?: Array<{ type?: number; data?: string }> };
+      try { answer = JSON.parse(response.body.toString('utf8')); }
+      catch { throw error('DNS_PUBLIC_FAILED', 'Public DNS returned invalid JSON after fake-IP resolution.'); }
+      if (!answer || answer.Status !== 0 || answer.TC === true || (answer.Answer !== undefined && !Array.isArray(answer.Answer))) {
+        throw error('DNS_PUBLIC_FAILED', 'Public DNS returned an invalid or unsuccessful answer after fake-IP resolution.');
+      }
+      const records: Address[] = [];
+      for (const record of answer.Answer || []) {
+        if (record?.type !== type) continue;
+        if (typeof record.data !== 'string' || net.isIP(record.data) !== family) {
+          throw error('DNS_PUBLIC_FAILED', 'Public DNS returned an invalid address after fake-IP resolution.');
+        }
+        records.push({ address: record.data, family });
+      }
+      if (records.length) return records;
+    }
+    throw error('DNS_PUBLIC_FAILED', 'Public DNS returned no addresses after fake-IP resolution.');
   }
 
   /** Compatibility validation only. Use fetch() to bind validation to transport. */
@@ -166,7 +202,8 @@ export class NetworkPolicy {
             if (opts?.all) callback(null, [{ ...pinned }]);
             else callback(null, pinned.address, pinned.family);
           }) as import('net').LookupFunction,
-          headers: { 'User-Agent': 'iExA/2.0 (+local desktop research client)', 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8', 'Accept-Encoding': 'identity', Connection: 'close', ...headers },
+          // The one-use agent closes after the body; explicit close can truncate proxied HTTP/1.1 responses.
+          headers: { 'User-Agent': 'iExA/2.0 (+local desktop research client)', 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8', 'Accept-Encoding': 'identity', Connection: 'keep-alive', ...headers },
         }, (response) => {
           responseStream = response;
           response.on('error', fail);

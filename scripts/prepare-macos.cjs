@@ -17,7 +17,8 @@ run(process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit']);
 // Keep the upstream dist for portable modules; emit only platform adaptations.
 const adapted = ['main/tools/DesktopAgent.ts', 'main/tools/desktop/MacDesktopAdapter.ts',
   'main/tools/desktop/DesktopControlSession.ts', 'main/tools/desktop/DesktopLiveState.ts',
-  'main/ide/ProjectRunPlanner.ts', 'main/server.ts', 'main/IexaNoticeHost.ts', 'main/agent/SystemPrompt.ts'];
+  'main/ide/ProjectRunPlanner.ts', 'main/server.ts', 'main/IexaNoticeHost.ts', 'main/agent/SystemPrompt.ts',
+  'main/tools/SearchTools.ts', 'main/tools/ToolExecutors.ts', 'main/security/NetworkPolicy.ts', 'main/api/TtsRoutes.ts'];
 for (const relative of adapted) {
   const source = path.join(root, 'src', relative);
   const output = path.join(root, 'dist', relative.replace(/\.ts$/, '.js'));

@@ -708,10 +708,10 @@ class WebSearch {
         limit = Math.min(12, Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 8));
         const suffix = Number.isSafeInteger(recencyDays) && recencyDays > 0 ? `&filters=ex1%3a%22ez${Math.min(3650, recencyDays)}%22` : '';
         const providers = [
+            `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
             `https://www.google.com/search?q=${encodeURIComponent(q)}&num=${limit}`,
             `https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}${suffix}`,
             `https://www.bing.com/search?q=${encodeURIComponent(q)}&count=${limit}${suffix}`,
-            `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
         ];
         const failures = [];
         for (const endpoint of providers) {
@@ -731,7 +731,7 @@ class WebSearch {
                     continue;
                 }
                 const output = results.map((item, i) => `${i + 1}. ${item.title}\nURL: ${item.url}\n来源: ${item.domain}\n摘要: ${item.snippet}`).join('\n\n');
-                return { output: `搜索词：${q}\n\n${output}`, success: true, metadata: { query: q, provider: new URL(endpoint).hostname, results } };
+                return { output: `搜索词：${q}\n\n${output}${failures.length ? `\n\n[搜索源回退：${failures.join('; ')}]` : ''}`, success: true, metadata: { query: q, provider: new URL(endpoint).hostname, results, ...(failures.length ? { failures } : {}) } };
             }
             catch (error) {
                 failures.push(`${new URL(endpoint).hostname}: ${error.message}`);
@@ -745,11 +745,14 @@ class WebSearch {
         let match;
         while (results.length < limit && (match = selector.exec(html))) {
             const url = this.clean(match[1]);
-            if (!/^https?:\/\//i.test(url))
-                continue;
             let title = this.clean(match[2]), snippet = this.clean(match[3] || '');
             try {
-                const parsed = new URL(url);
+                let parsed = new URL(url.startsWith('//') ? `https:${url}` : url);
+                if (parsed.username || parsed.password || !['http:', 'https:'].includes(parsed.protocol))
+                    continue;
+                if (['duckduckgo.com', 'html.duckduckgo.com'].includes(parsed.hostname) && parsed.pathname === '/l/') {
+                    parsed = new URL(parsed.searchParams.get('uddg') || '');
+                }
                 if (parsed.username || parsed.password || !['http:', 'https:'].includes(parsed.protocol))
                     continue;
                 results.push({ title: title.slice(0, 240) || parsed.hostname, url: parsed.toString(), domain: parsed.hostname, snippet: snippet.slice(0, 600) });

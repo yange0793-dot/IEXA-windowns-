@@ -175,16 +175,19 @@ function stripForSpeech(markdown) {
     text = text.replace(/\n{3,}/g, '\n\n');
     return text.trim();
 }
-function pythonCandidates() {
+function pythonCandidates(workspaceDir) {
     const override = process.env.IEXA_TTS_PYTHON;
     if (override)
         return [[override]];
-    return [['python'], ['py', '-3']];
+    const local = path.join(workspaceDir, 'integrations', 'speech', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+    if (fs.existsSync(local))
+        return [[local]];
+    return process.platform === 'win32' ? [['python'], ['py', '-3']] : [['python3'], ['python']];
 }
 /** Run one synthesis. Resolves with the produced file path. */
-function synthesize(textFile, outFile, voice, rate) {
+function synthesize(textFile, outFile, voice, rate, workspaceDir) {
     return new Promise((resolve, reject) => {
-        const attempts = pythonCandidates();
+        const attempts = pythonCandidates(workspaceDir);
         let index = 0;
         const run = () => {
             const [exe, ...prefix] = attempts[index];
@@ -310,7 +313,7 @@ async function handleTtsRoute(req, res, url, ctx) {
                     const textFile = path.join(cacheDir, `${path.basename(segment.file, '.mp3')}.txt`);
                     fs.writeFileSync(textFile, segment.text, 'utf8');
                     try {
-                        await synthesize(textFile, segment.file, voice, DEFAULT_RATE);
+                        await synthesize(textFile, segment.file, voice, DEFAULT_RATE, ctx.workspaceDir);
                     }
                     finally {
                         try {
