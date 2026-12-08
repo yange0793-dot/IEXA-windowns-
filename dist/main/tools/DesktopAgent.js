@@ -46,6 +46,7 @@ const ChromiumCdpAdapter_1 = require("./desktop/ChromiumCdpAdapter");
 const NativeIsolatedWorkspace_1 = require("./desktop/NativeIsolatedWorkspace");
 const DesktopHelperPath_1 = require("./desktop/DesktopHelperPath");
 const DesktopLiveState_1 = require("./desktop/DesktopLiveState");
+const MacDesktopAdapter_1 = require("./desktop/MacDesktopAdapter");
 const ENDPOINT = 'http://127.0.0.1:17891';
 const PROTOCOL_VERSION = 6;
 const nativeNeedsIdleCheck = new Set();
@@ -58,6 +59,7 @@ class DesktopAgent {
     nativeInstanceNonce;
     cdpAdapters = new Map();
     recoveryNoticesDelivered = new Set();
+    macAdapter;
     control;
     appRoot = (0, DesktopHelperPath_1.desktopApplicationRoot)();
     isolatedWorkspace;
@@ -104,7 +106,7 @@ class DesktopAgent {
         return result;
     }
     resetControl() { this.recoveryNoticesDelivered.clear(); this.control.reset(); }
-    close() { this.isolatedTransport?.close(); this.isolatedWorkspace?.close(); this.recoveryNoticesDelivered.clear(); this.control.reset(); for (const adapter of this.cdpAdapters.values())
+    close() { this.macAdapter?.close(); this.isolatedTransport?.close(); this.isolatedWorkspace?.close(); this.recoveryNoticesDelivered.clear(); this.control.reset(); for (const adapter of this.cdpAdapters.values())
         adapter.close(); this.cdpAdapters.clear(); }
     async healthy() {
         // Idle shutdown invalidates native observation state; do not trust cached liveness.
@@ -243,6 +245,12 @@ class DesktopAgent {
         throw new Error('Previous desktop action has not settled; control remains quarantined.');
     }
     async executeNative(args, signal) {
+        if (process.platform === 'darwin' && args.backend !== 'chromium-cdp' && !args.cdpEndpoint) {
+            if (args.backend === 'native-isolated')
+                return { success: false, output: 'macOS has no Windows isolated desktop. Use backend=native for macOS Accessibility, or chromium-cdp for a supplied browser target.' };
+            this.macAdapter ??= new MacDesktopAdapter_1.MacDesktopAdapter(this.captureFramesByDefault);
+            return this.macAdapter.execute(args, signal);
+        }
         if (args.backend === 'native-isolated') {
             try {
                 if (args.cdpEndpoint || args.cdpTargetId)

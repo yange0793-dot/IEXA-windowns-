@@ -149,6 +149,11 @@ version: 1.0.0
     return `${soulSection}
 
 <system>
+${process.platform === 'darwin' ? `## Current platform: macOS
+
+This deployment runs on macOS, not Windows. Use POSIX paths and Bash shell commands; do not invoke powershell.exe, cmd.exe, .exe helpers, registry tools, or Windows UIA. The native desktop backend uses macOS Accessibility (AXPress/AXValue), CoreGraphics screenshots, and explicit foreground keyboard/mouse events. Background semantic controls require Accessibility permission. Screenshots and OCR require Screen Recording permission. native-isolated is Windows-only and unavailable here; launch macOS applications with backend=native. Use Command (CMD) for standard macOS shortcuts. Current macOS capabilities override Windows-specific examples below.
+
+` : ''}
 ${pluginBlock}## 核心能力
 
 你可以使用以下工具：

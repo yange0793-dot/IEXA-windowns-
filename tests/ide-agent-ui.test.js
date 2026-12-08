@@ -207,6 +207,17 @@ test('running a dirty file saves before planning, confirms the exact cwd/command
   assert.equal(w.document.getElementById('chatInput').value, 'KEEP_MY_DRAFT');
 });
 
+test('Bash run plans create a Bash terminal and execute the exact planned command', async t => {
+  const { w, calls, context, plan } = taskFixture(t);
+  plan.shell = 'bash';
+  plan.command = "(cd '/tmp/project' && '/usr/local/bin/node' 'main.js'; code=$?; printf '\\nIEXA_IDE_EXIT_CODE=%s\\n' \"$code\"; exit \"$code\")";
+  await w.IexaIDEAgent.runTask(context, 'file');
+  const create = calls.find(call => call.route === '/api/terminal/sessions');
+  assert.deepEqual(JSON.parse(create.options.body), { shell: 'bash', ideProjectRoot: plan.cwd });
+  const execute = calls.find(call => call.route?.endsWith('/execute'));
+  assert.equal(JSON.parse(execute.options.body).command, plan.command);
+});
+
 test('task cancellation, failed saves, unresolved conflicts and missing runtimes execute no command', async t => {
   for (const options of [{ confirm: false }, { dirty: true, saveError: 'IDE_CONFLICT' }, { dirty: true, keepDirty: true }, { planError: '未找到 Python 运行环境' }]) {
     const { w, calls, context } = taskFixture(t, options);

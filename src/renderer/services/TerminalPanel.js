@@ -15,6 +15,17 @@ let terminalPollErrorShownFor = '';
 let terminalPollBlockedFor = '';
 let terminalPollInFlightFor = '';
 
+if (window.iexaDesktop?.platform === 'darwin' || /Mac/.test(navigator.platform)) {
+  const selector = document.getElementById('terminalShell');
+  if (selector) {
+    for (const option of Array.from(selector.options)) {
+      if (option.value !== 'bash') option.remove();
+      else option.textContent = 'Bash';
+    }
+    selector.value = 'bash';
+  }
+}
+
 function renderTerminalTabs() {
   const tabs = document.getElementById('terminalTabs');
   const stop = document.getElementById('terminalStopBtn');
@@ -119,7 +130,7 @@ async function loadTerminalSessions() {
 }
 
 async function createTerminalSession() {
-  const shell = document.getElementById('terminalShell')?.value || 'powershell';
+  const shell = document.getElementById('terminalShell')?.value || 'auto';
   try {
     const response = await fetch(`${API_BASE}/api/terminal/sessions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shell }),

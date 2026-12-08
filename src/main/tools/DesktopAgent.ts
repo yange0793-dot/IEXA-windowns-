@@ -10,6 +10,7 @@ import { ChromiumCdpAdapter } from './desktop/ChromiumCdpAdapter';
 import { NativeIsolatedWorkspace } from './desktop/NativeIsolatedWorkspace';
 import { desktopApplicationRoot, resolveDesktopHelper } from './desktop/DesktopHelperPath';
 import { recordDesktopControlResult, recordDesktopTransportPreview } from './desktop/DesktopLiveState';
+import { MacDesktopAdapter } from './desktop/MacDesktopAdapter';
 
 const ENDPOINT = 'http://127.0.0.1:17891';
 const PROTOCOL_VERSION = 6;
@@ -21,6 +22,7 @@ export class DesktopAgent {
   private nativeInstanceNonce?: string;
   private cdpAdapters = new Map<string, ChromiumCdpAdapter>();
   private recoveryNoticesDelivered = new Set<string>();
+  private macAdapter?: MacDesktopAdapter;
 
   private readonly control: DesktopControlSession;
   private readonly appRoot = desktopApplicationRoot();
@@ -61,7 +63,7 @@ export class DesktopAgent {
 
   resetControl(): void { this.recoveryNoticesDelivered.clear(); this.control.reset(); }
 
-  close(): void { this.isolatedTransport?.close(); this.isolatedWorkspace?.close(); this.recoveryNoticesDelivered.clear(); this.control.reset(); for (const adapter of this.cdpAdapters.values()) adapter.close(); this.cdpAdapters.clear(); }
+  close(): void { this.macAdapter?.close(); this.isolatedTransport?.close(); this.isolatedWorkspace?.close(); this.recoveryNoticesDelivered.clear(); this.control.reset(); for (const adapter of this.cdpAdapters.values()) adapter.close(); this.cdpAdapters.clear(); }
 
   private async healthy(): Promise<boolean> {
     // Idle shutdown invalidates native observation state; do not trust cached liveness.
@@ -163,6 +165,11 @@ export class DesktopAgent {
   }
 
   private async executeNative(args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    if (process.platform === 'darwin' && args.backend !== 'chromium-cdp' && !args.cdpEndpoint) {
+      if (args.backend === 'native-isolated') return { success: false, output: 'macOS has no Windows isolated desktop. Use backend=native for macOS Accessibility, or chromium-cdp for a supplied browser target.' };
+      this.macAdapter ??= new MacDesktopAdapter(this.captureFramesByDefault);
+      return this.macAdapter.execute(args, signal);
+    }
     if (args.backend === 'native-isolated') {
       try {
         if (args.cdpEndpoint || args.cdpTargetId) throw new Error('Isolated native workspace cannot use a Chromium endpoint.');

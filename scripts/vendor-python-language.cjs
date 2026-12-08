@@ -66,7 +66,7 @@ with zipfile.ZipFile(sys.argv[1]) as bundle:
 `;
   let previous;
   try {
-    const extraction = spawnSync('python', ['-I', '-B', '-X', 'utf8', '-c', script, archive, stage], { windowsHide: true, encoding: 'utf8', timeout: 30000 });
+    const extraction = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-X', 'utf8', '-c', script, archive, stage], { windowsHide: true, encoding: 'utf8', timeout: 30000 });
     if (extraction.status !== 0) throw Error('Python is needed only to reproduce the original VSIX: ' + extraction.stderr);
     fs.writeFileSync(path.join(stage, 'vendor-manifest.json'), JSON.stringify(manifest(stage), null, 2) + '\n');
     check(stage);

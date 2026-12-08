@@ -96,7 +96,7 @@
     let session = (data.sessions || []).find(item => item.running && rootKey(item.cwd) === rootKey(context.root));
     let created = false;
     if (!session) {
-      const shell = document.getElementById('terminalShell')?.value || 'powershell';
+      const shell = document.getElementById('terminalShell')?.value || 'auto';
       session = (await request('/api/terminal/sessions', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ shell, ideProjectRoot: context.root }),
@@ -186,13 +186,13 @@
       await updateContext(context);
       if (!window.iexaDesktop?.ide?.runPlan) throw new Error('运行计划接口尚未就绪');
       const plan = await window.iexaDesktop.ide.runPlan({ workspaceId, kind, ...(kind === 'file' ? { path: context.activeFile } : {}), ...(script ? { script } : {}) });
-      if (!plan?.command || !plan.cwd || plan.shell !== 'powershell' || !plan.exitMarker) throw new Error(plan?.error?.message || '运行计划无效');
+      if (!plan?.command || !plan.cwd || !['powershell', 'bash'].includes(plan.shell) || !plan.exitMarker) throw new Error(plan?.error?.message || '运行计划无效');
       if (!window.IexaDialogs?.confirm) throw new Error('确认对话框尚未就绪');
       if (!(await window.IexaDialogs.confirm(`${plan.label}\n\n工作目录：${plan.cwd}\n\n${plan.command}`))) return null;
       requireCurrentProject(context);
       const previous = tasks.get(workspaceId);
       if (previous?.sessionRunning) { await request(taskRoute(previous) + '/terminate', { method: 'POST' }); previous.sessionRunning = false; }
-      const { session } = await request('/api/terminal/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shell: 'powershell', ideProjectRoot: plan.cwd }) });
+      const { session } = await request('/api/terminal/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shell: plan.shell, ideProjectRoot: plan.cwd }) });
       if (!session?.id) throw new Error('终端会话创建失败');
       try { requireCurrentProject(context); }
       catch (error) { await request('/api/terminal/sessions/' + encodeURIComponent(session.id) + '/terminate', { method: 'POST' }); throw error; }

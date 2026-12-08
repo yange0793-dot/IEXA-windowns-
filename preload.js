@@ -53,6 +53,7 @@ const ide = {
 };
 
 contextBridge.exposeInMainWorld('iexaDesktop', {
+  platform: process.platform,
   ide,
   initialAppearance: ipcRenderer.sendSync('iexa:get-initial-appearance'),
   initialWindowState: ipcRenderer.sendSync('iexa:get-window-state'),

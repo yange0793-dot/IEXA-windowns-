@@ -529,9 +529,9 @@ test('actual server save retains desktop phases through new SessionManager reade
  t.after(()=>{assert.equal(path.dirname(path.resolve(root)),path.resolve(os.tmpdir()));assert.ok(path.basename(root).startsWith('iexa-desktop-history-'));fs.rmSync(root,{recursive:true,force:true});});
  const f=fixture();await f.run({action:'observe'});const result=await f.run({action:'click',target:{name:'Save'},verifyText:'Save'});
  const source=fs.readFileSync(path.join(__dirname,'../src/main/server.ts'),'utf8'),tree=ts.createSourceFile('server.ts',source,ts.ScriptTarget.Latest,true);
- const fn=tree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='saveSessionMessages');
- const store=new SessionManager(root);const context={groupFileChanges:require('../dist/main/session/FileChangeUndo').groupFileChanges,saveMessages:(id,messages)=>store.save(id,messages),agentCache:new Map(),saveSessionContext:()=>{},loadSessionStore:()=>({sessions:[]}),saveSessionStore:()=>{},normalizeThinkingLevel:x=>x,getThinkingLevel:()=> 'medium'};
- vm.runInNewContext(ts.transpileModule(fn.getText(tree),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
+ const functions=['withSessionWrite','saveSessionMessages'].map(name=>tree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name).getText(tree));
+ const store=new SessionManager(root);const context={groupFileChanges:require('../dist/main/session/FileChangeUndo').groupFileChanges,sessionWriteChains:new Map(),loadMessages:id=>store.loadSync(id)||[],messageLimitFor:()=>2000,saveMessages:(id,messages)=>store.save(id,messages),agentCache:new Map(),saveSessionContext:()=>{},loadSessionStore:()=>({sessions:[]}),saveSessionStore:()=>{},normalizeThinkingLevel:x=>x,getThinkingLevel:()=> 'medium'};
+ vm.runInNewContext(ts.transpileModule(functions.join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
  await context.saveSessionMessages('s',[],{role:'user',content:'run',timestamp:1},'done',[{id:'desktop',name:'desktop_control',args:{action:'click'},result}],undefined);
  const saved=new SessionManager(root).loadSync('s');assert.deepEqual(saved[1].toolCalls[0].result.metadata.desktop,JSON.parse(JSON.stringify(result.metadata.desktop)));
 });
@@ -568,7 +568,7 @@ test('background physical fallback and activation are denied before native side 
   {action:'click',relativeX:10,relativeY:10},
   {action:'type',text:'NO-INPUT'},
   {action:'click',target:{automationId:'saveButton'},forcePointer:true},
-  {action:'activate',handle:10}, {action:'launch',app:'notepad'}, {action:'minimize'},
+  {action:'activate',handle:10}, ...(process.platform === 'darwin' ? [] : [{action:'launch',app:'notepad'}]), {action:'minimize'},
  ]) {
   const f=fixture(); await f.run({action:'observe'}); f.focus(false);
   const r=await f.run({...action,background:true});
@@ -576,6 +576,15 @@ test('background physical fallback and activation are denied before native side 
   assert.equal(r.metadata.desktop.dispatchedActions,0);
   assert.equal(f.calls.some(c=>['click','click_element','type','type_element','activate','launch','minimize'].includes(c.action)),false);
  }
+});
+test('macOS background launch uses the native adapter without selecting a Windows isolated desktop', {skip: process.platform !== 'darwin'}, async () => {
+ const f=fixture({transport:async args=>args.action==='launch'?{success:true,output:JSON.stringify({ok:true,data:{window:{handle:10}}})}:undefined});
+ const result=await f.run({action:'launch',app:'TextEdit',background:true});
+ assert.equal(result.success,true,result.output);
+ const call=f.calls.find(item=>item.action==='launch');
+ assert.equal(call.backend,undefined);
+ assert.equal(call.background,true);
+ assert.equal(f.calls.some(item=>item.backend==='native-isolated'),false);
 });
 test('background rendered pixels without native selector are not an input capability',async()=>{
  const f=fixture(); f.elements.push({id:'vision',role:'button',text:'Painted',source:'local_cv',enabled:true});

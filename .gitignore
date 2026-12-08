@@ -18,6 +18,8 @@ attachments/
 desktop-agent/bin/
 desktop-agent/obj/
 desktop-agent/publish-next/
+desktop-agent/macos/publish/
+/resources/formatters/ruff
 
 # Build output
 *.exe

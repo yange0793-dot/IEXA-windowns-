@@ -3,9 +3,17 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { root, electronVersion, runtimeExe } = require('./electron-config.cjs');
 function probe(buildPath = root, executable = runtimeExe()) {
+  if (process.platform === 'darwin') {
+    const fs = require('node:fs');
+    for (const directory of [`prebuilds/darwin-${process.arch}`, 'build/Release']) {
+      const helper = path.join(buildPath, 'node_modules/node-pty', directory, 'spawn-helper');
+      if (fs.existsSync(helper)) fs.chmodSync(helper, fs.statSync(helper).mode | 0o100);
+    }
+  }
   const program = `
     const pty = require(${JSON.stringify(path.join(buildPath, 'node_modules/node-pty'))});
-    const terminal = pty.spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'echo IEXA_NATIVE_ABI_OK'], {
+    const windows = process.platform === 'win32';
+    const terminal = pty.spawn(windows ? process.env.ComSpec || 'cmd.exe' : '/bin/bash', windows ? ['/d', '/c', 'echo IEXA_NATIVE_ABI_OK'] : ['-lc', 'echo IEXA_NATIVE_ABI_OK'], {
       name: 'xterm-color', cols: 80, rows: 24, cwd: ${JSON.stringify(buildPath)}, env: process.env,
     });
     let output = '';
@@ -30,7 +38,7 @@ async function ensureNative(buildPath = root, executable = runtimeExe(), force =
   // prove this in the actual target executable, not the host Node installation.
   if (!force && probe(buildPath, executable)) return;
   const { rebuild } = await import('@electron/rebuild');
-  await rebuild({ buildPath, electronVersion: electronVersion(), arch: 'x64', onlyModules: ['node-pty'], force: true });
+  await rebuild({ buildPath, electronVersion: electronVersion(), arch: process.arch, onlyModules: ['node-pty'], force: true });
   if (!probe(buildPath, executable)) throw Error('Native node-pty failed under target Electron after rebuild');
 }
 if (require.main === module) ensureNative(root, runtimeExe(), process.argv.includes('--force'))

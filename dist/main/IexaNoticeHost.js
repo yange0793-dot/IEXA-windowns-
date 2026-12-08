@@ -115,7 +115,7 @@ function attach(executable) {
 }
 /** true = accepted for desktop display. Chat never waits for a window to load. */
 function showIexaNotice(kind, body, noticeTheme, onFailure) {
-    if (process.platform !== 'win32' || process.env.IEXA_HEADLESS === '1' || !body)
+    if (!['win32', 'darwin'].includes(process.platform) || process.platform === 'darwin' && !process.versions.electron || process.env.IEXA_HEADLESS === '1' || !body)
         return false;
     const id = ++seq, notice = { seq: id, kind, body: body.slice(0, 4096), noticeTheme };
     if (pending.size === 5)

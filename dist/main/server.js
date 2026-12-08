@@ -2405,6 +2405,11 @@ function autostartCommand() {
     return `wscript.exe "${AUTOSTART_SCRIPT}"`;
 }
 function readAutostartState() {
+    if (process.platform === 'darwin' && process.versions.electron) {
+        const { app } = require('electron');
+        const state = app.getLoginItemSettings();
+        return { enabled: state.openAtLogin === true, command: process.execPath, supported: app.isPackaged };
+    }
     if (process.platform !== 'win32')
         return { enabled: false, command: '', supported: false };
     try {
@@ -2420,6 +2425,18 @@ function readAutostartState() {
     }
 }
 function writeAutostartState(enabled) {
+    if (process.platform === 'darwin' && process.versions.electron) {
+        const { app } = require('electron');
+        if (!app.isPackaged)
+            return { enabled: false, command: '', supported: false, error: 'Install the macOS app before enabling login startup.' };
+        try {
+            app.setLoginItemSettings({ openAtLogin: enabled, openAsHidden: true });
+            return readAutostartState();
+        }
+        catch (error) {
+            return { ...readAutostartState(), error: error.message };
+        }
+    }
     if (process.platform !== 'win32') {
         return { enabled: false, command: '', supported: false, error: '仅 Windows 支持开机自启' };
     }

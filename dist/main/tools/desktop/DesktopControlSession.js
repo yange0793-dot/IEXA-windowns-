@@ -285,7 +285,7 @@ class DesktopControlSession {
                 owner.controlMode ??= 'background';
                 // A new background app must be launched on its own desktop. Existing
                 // windows stay on their current desktop; never move or activate them.
-                const launchIsolated = action === 'launch' && owner.controlMode === 'background' && !owner.identity && args.backend === undefined && args.cdpEndpoint === undefined && !owner.backendContext?.backend && !owner.backendContext?.cdpEndpoint;
+                const launchIsolated = process.platform === 'win32' && action === 'launch' && owner.controlMode === 'background' && !owner.identity && args.backend === undefined && args.cdpEndpoint === undefined && !owner.backendContext?.backend && !owner.backendContext?.cdpEndpoint;
                 if (launchIsolated || args.backend !== undefined || args.cdpEndpoint !== undefined || args.cdpTargetId !== undefined) {
                     const next = { ...owner.backendContext, ...(launchIsolated ? { backend: 'native-isolated' } : {}), ...(args.backend !== undefined ? { backend: args.backend } : {}), ...(args.cdpEndpoint !== undefined ? { cdpEndpoint: args.cdpEndpoint } : {}), ...(args.cdpTargetId !== undefined ? { cdpTargetId: args.cdpTargetId } : {}) };
                     if (next.backend === 'native' || next.backend === 'native-isolated') {
@@ -523,7 +523,7 @@ class DesktopControlSession {
                     }
                     if (step.background === true && (step.autoActivate === true || step.forcePointer === true))
                         throw new Error('Background mode forbids activation and physical pointer fallback.');
-                    if (step.background === true && ['launch', 'activate', 'minimize', 'read_focused'].includes(name) && !(name === 'launch' && transportContext.backend === 'native-isolated'))
+                    if (step.background === true && ['launch', 'activate', 'minimize', 'read_focused'].includes(name) && !(name === 'launch' && (transportContext.backend === 'native-isolated' || process.platform === 'darwin')))
                         throw new Error('This action changes or reads foreground state; use a background application adapter instead.');
                     if (bindingActions.has(name)) {
                         if (name === 'bind_window')

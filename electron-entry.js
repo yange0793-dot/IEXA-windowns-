@@ -20,6 +20,9 @@ const { mainWindowChromeOptions, mainWindowState, runWindowCommand, createWindow
 // some Windows installations resolve `localhost` to ::1 first.
 const LOOPBACK_HOST = '127.0.0.1';
 const HEADLESS = process.env.IEXA_HEADLESS === '1';
+if (process.platform === 'darwin') {
+  process.env.PATH = [...new Set(['/usr/local/bin', '/opt/homebrew/bin', ...String(process.env.PATH || '').split(':')])].join(':');
+}
 
 /** Find a random free port on 127.0.0.1 */
 function findFreePort() {
@@ -701,8 +704,8 @@ ipcMain.handle('iexa:run-file', async (_evt, targetPath) => {
     if (!RUNNABLE_EXTENSIONS.has(ext)) return { ok: false, error: '该类型不支持直接运行' };
     let command = abs;
     let args = [];
-    if (ext === '.ps1') { command = 'powershell.exe'; args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', abs]; }
-    else if (ext === '.py') { command = 'python'; args = [abs]; }
+    if (ext === '.ps1') { command = process.platform === 'win32' ? 'powershell.exe' : 'pwsh'; args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', abs]; }
+    else if (ext === '.py') { command = process.platform === 'win32' ? 'python' : 'python3'; args = [abs]; }
     else if (ext === '.js') { command = 'node'; args = [abs]; }
     else if (ext === '.sh') { command = 'bash'; args = [abs]; }
     const child = spawn(command, args, {
@@ -1021,7 +1024,7 @@ function createUpdateService() {
   try {
     updateService = new UpdateService({
       adapter: autoUpdater,
-      enabled: app.isPackaged,
+      enabled: app.isPackaged && process.platform === 'win32',
       currentVersion: app.getVersion(),
       onStatus: (event) => {
         try {
@@ -1144,6 +1147,11 @@ app.whenReady().then(async () => {
   console.log('[IEXA] App dir:', __dirname);
 
   try {
+    if (process.platform === 'darwin') {
+      Menu.setApplicationMenu(Menu.buildFromTemplate([
+        { role: 'appMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' },
+      ]));
+    }
     // Each instance gets its own workspace (sessions/memory/settings)
     ensureInstanceWorkspace();
 

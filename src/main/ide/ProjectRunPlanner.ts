@@ -5,7 +5,7 @@ import { FileWorkspace, IDEError } from './FileWorkspace';
 export type ProjectRunKind = 'file' | 'project' | 'build' | 'test';
 export interface ProjectRunRequest { kind: ProjectRunKind; path?: string; script?: string; }
 export interface ProjectRunPlan {
-  label: string; kind: ProjectRunKind; cwd: string; shell: 'powershell';
+  label: string; kind: ProjectRunKind; cwd: string; shell: 'powershell' | 'bash';
   command: string; executable: string; args: string[]; exitMarker: string;
   language: string; entry?: string; script?: string; scriptCommand?: string;
 }
@@ -15,6 +15,11 @@ const EXIT_MARKER = 'IEXA_IDE_EXIT_CODE';
 export function quotePowerShellArgument(value: string): string {
   if (typeof value !== 'string' || value.includes('\0')) throw new IDEError('IDE_RUN_ARGUMENT', '运行参数包含无效字符。');
   return "'" + value.replace(/'/g, "''") + "'";
+}
+/** POSIX single quotes prevent expansion; embedded quotes are escaped outside them. */
+export function quotePosixArgument(value: string): string {
+  if (typeof value !== 'string' || value.includes('\0')) throw new IDEError('IDE_RUN_ARGUMENT', '运行参数包含无效字符。');
+  return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
 /** Builds reviewable terminal commands only. It never starts a program, probes a
@@ -32,6 +37,12 @@ export class ProjectRunPlanner {
     if (request.path !== undefined && typeof request.path !== 'string') throw new IDEError('IDE_RUN_PATH', '运行入口必须是项目内相对路径。');
     if (request.script !== undefined && (typeof request.script !== 'string' || !request.script || request.script.length > 200 || request.script.includes('\0'))) throw new IDEError('IDE_RUN_SCRIPT', '项目脚本名称无效。');
     const finish = (executable: string, args: string[], language: string, label: string, extra: Partial<ProjectRunPlan> = {}): ProjectRunPlan => {
+      if (this.platform !== 'win32') {
+        const invoke = [executable, ...args].map(quotePosixArgument).join(' ');
+        // Keep the terminal and its cwd alive, retaining failures before printf changes $?.
+        const command = `(iexaRunExitCode=0; cd -- ${quotePosixArgument(root)} && ${invoke} || iexaRunExitCode=$?; printf '\\n${EXIT_MARKER}=%s\\n' "$iexaRunExitCode"; exit "$iexaRunExitCode")`;
+        return { label, kind: request.kind, cwd: root, shell: 'bash', command, executable, args, exitMarker: EXIT_MARKER, language, ...extra };
+      }
       const invoke = '& ' + [executable, ...args].map(quotePowerShellArgument).join(' ');
       // Reset stale native exit state, capture immediately, and keep the user's
       // terminal alive. Failed invocation reports 1 instead of an old success.

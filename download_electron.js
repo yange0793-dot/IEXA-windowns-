@@ -172,6 +172,17 @@ async function installedRuntimeValid() {
 
 async function main() {
   const version = electronVersion();
+  if (process.platform !== 'win32') {
+    require('electron');
+    const executable = require('./scripts/electron-config.cjs').runtimeExe();
+    const result = spawnSync(executable, ['-p', 'process.versions.electron'], {
+      encoding: 'utf8', timeout: 30000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
+    if (result.error || result.status !== 0 || result.stdout.trim() !== version)
+      throw result.error || Error(`Electron ${version} is not runnable: ${result.stderr || result.stdout}`);
+    console.log(`Using official ${process.platform}-${process.arch} Electron ${version}; no runtime compilation.`);
+    return executable;
+  }
   if (process.argv.includes('--install') && await installedRuntimeValid()) {
     fs.writeFileSync(path.join(root, 'node_modules/electron/path.txt'), 'electron.exe');
     console.log(`Using installed Electron ${version}; skipping download/install.`);

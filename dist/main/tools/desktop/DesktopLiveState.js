@@ -53,6 +53,8 @@ class DesktopLiveState {
                 catch { /* Invalid transport metadata supplies no preview source. */ }
             }
         }
+        else if (process.platform === 'darwin' && control.backend === 'native')
+            source = { backend: 'native' };
         else if (sameTarget)
             source = this.source;
         if (!result.success) {
@@ -71,7 +73,7 @@ class DesktopLiveState {
         };
         this.updatedAt = Date.now();
         this.success = result.success;
-        if (source?.backend === 'chromium-cdp') {
+        if (source?.backend === 'chromium-cdp' || process.platform === 'darwin' && source?.backend === 'native') {
             const candidate = this.candidate;
             if (candidate?.source.backend === source.backend && candidate.source.endpoint === source.endpoint && (!source.targetId || source.targetId === candidate.source.targetId)) {
                 this.frame = candidate;
@@ -85,7 +87,7 @@ class DesktopLiveState {
     async readFrame(signal) {
         if (signal?.aborted)
             throw signal.reason || new Error('Preview request cancelled.');
-        if (this.source?.backend === 'chromium-cdp') {
+        if (this.source?.backend === 'chromium-cdp' || process.platform === 'darwin' && this.source?.backend === 'native') {
             if (!this.frame)
                 return unavailable(404, '当前浏览器目标尚无观察快照。');
             return new Response(new Uint8Array(this.frame.bytes), { headers: {

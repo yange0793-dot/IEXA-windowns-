@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ProjectRunPlanner = void 0;
 exports.quotePowerShellArgument = quotePowerShellArgument;
+exports.quotePosixArgument = quotePosixArgument;
 const fs = __importStar(require("fs"));
 const path = __importStar(require("path"));
 const FileWorkspace_1 = require("./FileWorkspace");
@@ -44,6 +45,12 @@ function quotePowerShellArgument(value) {
     if (typeof value !== 'string' || value.includes('\0'))
         throw new FileWorkspace_1.IDEError('IDE_RUN_ARGUMENT', '运行参数包含无效字符。');
     return "'" + value.replace(/'/g, "''") + "'";
+}
+/** POSIX single quotes prevent expansion; embedded quotes are escaped outside them. */
+function quotePosixArgument(value) {
+    if (typeof value !== 'string' || value.includes('\0'))
+        throw new FileWorkspace_1.IDEError('IDE_RUN_ARGUMENT', '运行参数包含无效字符。');
+    return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 /** Builds reviewable terminal commands only. It never starts a program, probes a
  * port, downloads a runner, or changes process/system environment variables. */
@@ -65,6 +72,12 @@ class ProjectRunPlanner {
         if (request.script !== undefined && (typeof request.script !== 'string' || !request.script || request.script.length > 200 || request.script.includes('\0')))
             throw new FileWorkspace_1.IDEError('IDE_RUN_SCRIPT', '项目脚本名称无效。');
         const finish = (executable, args, language, label, extra = {}) => {
+            if (this.platform !== 'win32') {
+                const invoke = [executable, ...args].map(quotePosixArgument).join(' ');
+                // Keep the terminal and its cwd alive, retaining failures before printf changes $?.
+                const command = `(iexaRunExitCode=0; cd -- ${quotePosixArgument(root)} && ${invoke} || iexaRunExitCode=$?; printf '\\n${EXIT_MARKER}=%s\\n' "$iexaRunExitCode"; exit "$iexaRunExitCode")`;
+                return { label, kind: request.kind, cwd: root, shell: 'bash', command, executable, args, exitMarker: EXIT_MARKER, language, ...extra };
+            }
             const invoke = '& ' + [executable, ...args].map(quotePowerShellArgument).join(' ');
             // Reset stale native exit state, capture immediately, and keep the user's
             // terminal alive. Failed invocation reports 1 instead of an old success.

@@ -7,7 +7,10 @@ function electronVersion() {
   return version;
 }
 function runtimeDir() { return path.join(root, 'node_modules/electron/dist'); }
-function runtimeExe() { return path.join(runtimeDir(), 'electron.exe'); }
+function runtimeExe() {
+  return path.join(runtimeDir(), process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron'
+    : process.platform === 'win32' ? 'electron.exe' : 'electron');
+}
 function assertInside(parent, target) {
   const relative = path.relative(path.resolve(parent), path.resolve(target));
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw Error(`Unsafe output path: ${target}`);
