@@ -52,7 +52,8 @@
       list.hidden = records.size < 2;
       const record = records.get(selected); detail.hidden = !record;
       if (record) {
-        title.textContent = record.nickname; meta.textContent = `${labels[record.status] || record.status} · ${record.model}${record.pendingCount ? ' · ' + IexaI18n.t('sub.pendingCount', { count: record.pendingCount }) : ''}`;
+        const route = [record.profileName, record.provider, record.model].filter(Boolean).join(' / ');
+        title.textContent = record.nickname; meta.textContent = `${labels[record.status] || record.status} · ${route}${record.pendingCount ? ' · ' + IexaI18n.t('sub.pendingCount', { count: record.pendingCount }) : ''}`;
         infoText.textContent = `${record.prompt || ''}\n${IexaI18n.t('sub.sharedDir')}${record.workspaceDir ? '\n' + record.workspaceDir : ''}`;
         close.hidden = record.status === 'closed'; resume.hidden = !['closed', 'interrupted'].includes(record.status);
         input.disabled = send.disabled = ['closed', 'interrupted', 'cancelling'].includes(record.status);

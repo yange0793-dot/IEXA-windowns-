@@ -25,8 +25,10 @@ let activeProfileId = '';
 
 async function fetchProfiles() {
   const resp = await fetch(`${API_BASE}/api/profiles`);
+  if (resp.ok === false) throw new Error('读取模型设置失败');
   const data = await resp.json();
   profilesCache = data.profiles || [];
+  applyProfileSettings(data);
   const uaInput = document.getElementById('profileEditorUserAgent');
   if (uaInput && data.defaultUserAgent) uaInput.placeholder = data.defaultUserAgent;
   activeProfileId = data.activeProfileId || '';
@@ -763,6 +765,73 @@ function initContextCompactionControl() {
 }
 
 // ---- Profile List (settings) ----
+const PROFILE_SETTINGS_DEFAULTS = {
+  fastModeDefault: true,
+  imageCompressionEnabled: true,
+  imageHistoryUserTurns: 1,
+  subAgentProfileId: '',
+};
+let profileSettings = { ...PROFILE_SETTINGS_DEFAULTS };
+let profileSettingsSaving = false;
+
+function applyProfileSettings(data) {
+  profileSettings = {
+    fastModeDefault: data.fastModeDefault !== false,
+    imageCompressionEnabled: data.imageCompressionEnabled !== false,
+    imageHistoryUserTurns: Number.isSafeInteger(data.imageHistoryUserTurns) && data.imageHistoryUserTurns >= 0 ? data.imageHistoryUserTurns : 1,
+    subAgentProfileId: typeof data.subAgentProfileId === 'string' ? data.subAgentProfileId : '',
+  };
+  globalThis.imageCompressionEnabled = profileSettings.imageCompressionEnabled;
+  const select = document.getElementById('subAgentProfileId');
+  if (select) {
+    select.replaceChildren(new Option('跟随主模型', ''));
+    for (const profile of profilesCache) {
+      select.add(new Option(`${profile.name || profile.model} / ${profile.provider} / ${profile.model}`, profile.id));
+    }
+  }
+  for (const control of document.querySelectorAll('[data-profile-setting]')) {
+    const value = profileSettings[control.dataset.profileSetting];
+    if (control.type === 'checkbox') control.checked = value;
+    else control.value = String(value);
+    control.disabled = profileSettingsSaving;
+  }
+}
+
+async function saveProfileSetting(control) {
+  if (profileSettingsSaving) return;
+  const key = control.dataset.profileSetting;
+  let value = control.type === 'checkbox' ? control.checked : control.value;
+  if (key === 'imageHistoryUserTurns') {
+    value = Number(value);
+    if (!control.reportValidity() || !Number.isSafeInteger(value) || value < 0) return;
+  }
+  const previous = { ...profileSettings };
+  profileSettingsSaving = true;
+  for (const field of document.querySelectorAll('[data-profile-setting]')) field.disabled = true;
+  try {
+    const response = await fetch(`${API_BASE}/api/profiles`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [key]: value }),
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || String(response.status));
+    }
+    await fetchProfiles();
+  } catch (error) {
+    applyProfileSettings(previous);
+    addError('保存模型设置失败：' + (error.message || error));
+  } finally {
+    profileSettingsSaving = false;
+    for (const field of document.querySelectorAll('[data-profile-setting]')) field.disabled = false;
+  }
+}
+
+function initProfileSettingsControls() {
+  for (const control of document.querySelectorAll('[data-profile-setting]')) {
+    control.addEventListener('change', () => saveProfileSetting(control));
+  }
+}
+
 async function loadVisionProfileSetting() {
   const select = document.getElementById('visionProfileSelect');
   if (!select) return;
@@ -1016,6 +1085,7 @@ async function saveProfile() {
 // The script is evaluated before app.js, so a top-level call could reach a
 // binding that app.js has not initialised yet (temporal dead zone).
 function initModelProfilesModule() {
+  initProfileSettingsControls();
   initModelSelectorControl();
   installPopoverHitGuard();
   const fastModeBtn = document.getElementById('fastModeBtn');

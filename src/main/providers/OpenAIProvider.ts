@@ -709,6 +709,8 @@ export class OpenAIProvider {
   }
 
   private shouldFallbackReasoning(status: number, errorText: string, body: Record<string, unknown>): boolean {
+    // Fast requests must retain the selected effort and surface upstream refusals.
+    if (this.fastMode) return false;
     if (this.reasoningWireMode !== 'full' || ![400, 422].includes(status)) return false;
     const hasReasoningFields = ['reasoning_effort', 'reasoning', 'thinking', 'enable_thinking', 'thinking_budget']
       .some((key) => key in body);

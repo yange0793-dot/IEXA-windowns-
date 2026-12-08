@@ -7,13 +7,21 @@ import { PermissionMode, PermissionResolver } from '../security/PermissionManage
 import { QuestionResolver } from './QuestionBroker';
 import { Trace } from '../observability/Trace';
 import { CostTracker } from '../observability/CostTracker';
-import { SubAgentManager, SubAgentSummary } from './SubAgentManager';
+import { SubAgentManager, SubAgentRecord, SubAgentSummary } from './SubAgentManager';
 import { HookSpec } from './HookRunner';
 import type { BotStore } from '../bots/BotStore';
 import type { TaskScheduler } from '../tasks/Scheduler';
 import { ShellSessionTools } from '../tools/ShellSessionTools';
 import type { JobBridge } from './ToolRuntime';
 export interface AgentRuntimeConfig extends Omit<AgentLoopConfig, 'toolRuntime' | 'sessionId' | 'getAbortSignal'> {
+    profileId?: string;
+    profileName?: string;
+    subAgentProvider?: AgentLoopConfig['provider'];
+    subAgentProfileId?: string;
+    subAgentProfileName?: string;
+    subAgentMaxTokens?: number;
+    subAgentContextWindow?: number;
+    subAgentDesktopCaptureFrames?: boolean;
     allowedToolNames?: string[];
     sessionId: string;
     auditDir?: string;
@@ -27,7 +35,7 @@ export interface AgentRuntimeConfig extends Omit<AgentLoopConfig, 'toolRuntime' 
     onSubAgentUsage?: (usage: {
         inputTokens: number;
         outputTokens: number;
-    }) => void;
+    }, record: SubAgentRecord) => void;
     subAgentTree?: SubAgentManager;
     questionResolver?: QuestionResolver;
     hooks?: () => HookSpec[];

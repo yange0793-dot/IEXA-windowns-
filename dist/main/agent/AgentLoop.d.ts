@@ -58,6 +58,8 @@ export interface AgentLoopConfig {
     contextWindow?: number;
     /** Where compaction starts, as a share of the window (0.5–1.0; default 0.8). */
     compactionThresholdRatio?: number;
+    /** Number of latest actual user turns whose images may leave the process. 0 retains all. */
+    imageHistoryUserTurns?: number;
     /** Called when model file_reads a skill SKILL.md */
     onSkillRead?: (resolvedPath: string) => void;
     /** Called after model writes/edits a path under skills/ */

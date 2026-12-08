@@ -152,7 +152,19 @@ let localApiEndpoint: { baseUrl: string; token: string } | null = null;
 const taskScheduler = createTaskScheduler({
   file: SCHEDULED_TASKS_FILE,
   endpoint: () => localApiEndpoint,
-  loadSettings, loadSessionStore, saveSessionStore, saveMessages,
+  loadSettings, loadSessionStore,
+  saveSessionStore: (store) => {
+    const sessions = store as SessionStore;
+    const existing = new Set(loadSessionStore().sessions.map(session => session.id));
+    for (const session of sessions.sessions) {
+      if (!existing.has(session.id) && session.fastModeEnabled === undefined && session.modelBinding) {
+        const profile = loadSettings().profiles.find(item => item.id === session.modelBinding!.profileId);
+        session.fastModeEnabled = defaultFastModeEnabled(profile);
+      }
+    }
+    saveSessionStore(sessions);
+  },
+  saveMessages,
   getProjectRoot, modelBindingForProfile, broadcastSessionEvent,
 });
 // Any open client refreshes its badge and list when a task fires, flips or is
@@ -455,6 +467,12 @@ interface AppSettings {
   contextCompactionThreshold?: number;
   permissionMode?: PermissionMode;
   visionProfileId?: string;
+  fastModeDefault?: boolean;
+  imageCompressionEnabled?: boolean;
+  /** Number of recent user turns whose images are sent; zero retains all. */
+  imageHistoryUserTurns?: number;
+  /** Empty inherits the conversation's main model profile. */
+  subAgentProfileId?: string;
   /** 小楠的主动模式：true/未设置 = 热情（会主动开口），false = 安静（只回不主动）。 */
   proactive?: boolean;
 }
@@ -464,6 +482,12 @@ function loadSettings(): AppSettings {
   try {
     if (fs.existsSync(SETTINGS_FILE) || fs.existsSync(`${SETTINGS_FILE}.bak`)) {
       const raw = loadProtectedSettings<Record<string, any>>(SETTINGS_FILE, () => ({}));
+      const followupSettings = {
+        fastModeDefault: typeof raw.fastModeDefault === 'boolean' ? raw.fastModeDefault : true,
+        imageCompressionEnabled: typeof raw.imageCompressionEnabled === 'boolean' ? raw.imageCompressionEnabled : true,
+        imageHistoryUserTurns: Number.isSafeInteger(raw.imageHistoryUserTurns) && raw.imageHistoryUserTurns >= 0 ? raw.imageHistoryUserTurns : 1,
+        subAgentProfileId: typeof raw.subAgentProfileId === 'string' ? raw.subAgentProfileId.trim() : '',
+      };
       // Migrate old format
       if (!raw.profiles && raw.provider) {
         return {
@@ -477,6 +501,7 @@ function loadSettings(): AppSettings {
             userAgent: normalizeCustomUserAgent(raw.userAgent),
           }],
           activeProfileId: 'default',
+          ...followupSettings,
         };
       }
       return {
@@ -487,13 +512,15 @@ function loadSettings(): AppSettings {
         contextCompactionThreshold: normalizeContextCompactionThreshold(raw.contextCompactionThreshold),
         permissionMode: normalizePermissionMode(raw.permissionMode),
         visionProfileId: typeof raw.visionProfileId === 'string' ? raw.visionProfileId : undefined,
+        ...followupSettings,
         // 主动模式：漏掉这一行，写进去的值读不回来，isProactiveEnabled() 永远
         // 看到 undefined，于是永远是热情。设置文件里有值也没用。
         proactive: typeof raw.proactive === 'boolean' ? raw.proactive : undefined,
       };
     }
   } catch (error) { throw error; }
-  return { profiles: [], activeProfileId: '', thinkingLevel: 'medium', permissionMode: 'risk' };
+  return { profiles: [], activeProfileId: '', thinkingLevel: 'medium', permissionMode: 'risk',
+    fastModeDefault: true, imageCompressionEnabled: true, imageHistoryUserTurns: 1, subAgentProfileId: '' };
 }
 
 function profileLikelySupportsVision(profile: ModelProfile | null | undefined): boolean {
@@ -613,13 +640,31 @@ function profileForSession(sessionId: string): ModelProfile | null {
 /** Fast is an endpoint capability, not a model-name promise. A profile must
  * explicitly opt in because many relays reject unknown service_tier fields. */
 function profileSupportsFastMode(profile: ModelProfile | null | undefined): boolean {
-  if (!profile?.fastModeSupported) return false;
+  if (profile?.fastModeSupported !== true) return false;
   const provider = String(profile.provider || '').toLowerCase();
   const model = String(profile.model || '').toLowerCase();
   const isOpenAICompatible = provider === 'openai' || provider === 'openrouter' || provider === 'custom';
   if (profile.apiMode !== 'responses') return false;
   const isCodexFamily = /(?:^|[-_/])gpt(?:[-_/]|$)|codex/.test(model);
   return isOpenAICompatible && isCodexFamily;
+}
+
+function defaultFastModeEnabled(profile: ModelProfile | null | undefined): boolean {
+  return loadSettings().fastModeDefault === true && profileSupportsFastMode(profile);
+}
+
+function providerForProfile(profile: ModelProfile, thinkingLevel: ReturnType<typeof getThinkingLevel>, fastMode: boolean) {
+  return ProviderFactory.create({
+    type: profile.provider as ProviderType,
+    name: profile.provider,
+    model: profile.model,
+    apiKey: profile.apiKey,
+    userAgent: profile.userAgent,
+    baseURL: profile.baseURL || undefined,
+    thinkingLevel: clampThinkingLevel(thinkingLevel, profile.provider, profile.model),
+    fastMode,
+    apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions',
+  });
 }
 
 function maskKey(key: string): string {
@@ -1663,8 +1708,18 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
   finishPendingAgentInvalidation(sessionId);
   const profile = profileForSession(sessionId);
   if (!profile || !profile.apiKey) return null;
+  const settings = loadSettings();
+  const subAgentProfile = settings.subAgentProfileId
+    ? settings.profiles.find(item => item.id === settings.subAgentProfileId)
+    : profile;
+  if (!subAgentProfile?.apiKey) throw new HttpError(409, '子代理模型配置已删除或缺少密钥，请重新选择子代理模型。');
   const session = loadSessionStoreStrict().sessions.find((item) => item.id === sessionId);
-  const routeSignature = JSON.stringify({ profile, fastModeEnabled: session?.fastModeEnabled === true });
+  const useFastMode = session?.fastModeEnabled === true && profileSupportsFastMode(profile);
+  const subAgentFastModeEnabled = settings.subAgentProfileId
+    ? settings.fastModeDefault === true && profileSupportsFastMode(subAgentProfile)
+    : useFastMode;
+  const routeSignature = JSON.stringify({ profile, fastModeEnabled: useFastMode, subAgentProfile,
+    subAgentFastModeEnabled, imageHistoryUserTurns: settings.imageHistoryUserTurns });
   let agent = agentCache.get(sessionId);
   if (agent) {
     const wantRoot = sessionProjectRoot(sessionId) || WORKSPACE_DIR;
@@ -1689,7 +1744,6 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
   if (naturalSession !== expectedNatural) {
     throw new HttpError(409, '会话模式在建 Agent 时发生变化，请重试。');
   }
-  const useFastMode = session?.fastModeEnabled === true && profileSupportsFastMode(profile);
   // Natural chat runs with reasoning off, matching the unprompted path.
   //
   // The two paths used to differ here: a reply used the global setting (high),
@@ -1701,17 +1755,10 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
   // reasoning budget is spent before the first visible character. 语气和规则
   // 优先级由人格块保证，不靠思考档位。
   const turnThinkingLevel = naturalSession ? 'off' : getThinkingLevel();
-  const provider = ProviderFactory.create({
-    type: profile.provider as ProviderType,
-    name: profile.provider,
-    model: profile.model,
-    apiKey: profile.apiKey,
-    userAgent: profile.userAgent,
-    baseURL: profile.baseURL || undefined,
-    thinkingLevel: clampThinkingLevel(turnThinkingLevel, profile.provider, profile.model),
-    fastMode: useFastMode,
-    apiMode: profile.apiMode === 'responses' ? 'responses' : 'chat_completions',
-  });
+  const provider = providerForProfile(profile, turnThinkingLevel, useFastMode);
+  const subAgentProvider = settings.subAgentProfileId
+    ? providerForProfile(subAgentProfile, turnThinkingLevel, subAgentFastModeEnabled)
+    : provider;
 
   // Tools run in this conversation's bound project. The global project only
   // selects the default for new conversations and never retargets background work.
@@ -1721,6 +1768,15 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
   const skillsDir = skillStore.getSkillsDir();
   const config: Omit<AgentRuntimeConfig, 'sessionId'> = {
     provider,
+    profileId: profile.id,
+    profileName: profile.name,
+    imageHistoryUserTurns: settings.imageHistoryUserTurns,
+    subAgentProvider,
+    subAgentProfileId: subAgentProfile.id,
+    subAgentProfileName: subAgentProfile.name,
+    subAgentMaxTokens: subAgentProfile.maxOutputTokens || 64000,
+    subAgentContextWindow: effectiveContextWindow(subAgentProfile, subAgentProfile.contextCompactionLimit ?? settings.contextCompactionLimit),
+    subAgentDesktopCaptureFrames: profileLikelySupportsVision(subAgentProfile),
     workspaceDir: toolCwd,
     memoryDir: bot ? botStore.memoryDir(bot.id) : (naturalSession ? NATURE_MEMORY_DIR : MEMORY_DIR),
     // Natural chat carries no task tools - it is a conversation. Memory is the
@@ -1785,7 +1841,12 @@ function getOrCreateAgent(sessionId: string, expectedNatural: boolean): AgentRun
   agent = new AgentRuntime({ ...config, sessionId,
     subAgentDir: path.join(WORKSPACE_DIR, '.iexa-subagents'),
     onSubAgentChange: (agent) => broadcastSessionEvent('subagent_changed', { sessionId, agent }),
-    onSubAgentUsage: (usage) => recordTokenUsage(profile, usage), auditDir: path.join(WORKSPACE_DIR, '.iexa-audit'), traceDir: TRACES_DIR, hooks: () => loadHookSpecs(WORKSPACE_DIR) });
+    onSubAgentUsage: (usage, record) => {
+      const usageProfile = record?.profileId && record.profileId !== subAgentProfile.id
+        ? loadSettings().profiles.find(item => item.id === record.profileId)
+        : subAgentProfile;
+      if (usageProfile) recordTokenUsage(usageProfile, usage);
+    }, auditDir: path.join(WORKSPACE_DIR, '.iexa-audit'), traceDir: TRACES_DIR, hooks: () => loadHookSpecs(WORKSPACE_DIR) });
   if (agentCache.size >= 32) {
     const idle = [...agentCache.keys()].find(id => !runningSessionIds.has(id) && !agentCache.get(id)?.hasBackgroundWork());
     if (!idle) throw new HttpError(429, '活动会话配额已满。');
@@ -1806,7 +1867,8 @@ async function runNativeBotWork(botId: string, message: string, signal: AbortSig
   const now = Date.now(); const root = getProjectRoot();
   const session: Session = { id: 'sess_' + crypto.randomUUID(), botId, title: `${planning ? '规划' : '协作'} · ${bot.name}`,
     titleSource: 'manual', created: now, updated: now, messageCount: 0,
-    modelBinding: modelBindingForProfile(profile), projectRoot: root || '', projectName: root ? path.basename(root) : '无项目' };
+    modelBinding: modelBindingForProfile(profile), fastModeEnabled: defaultFastModeEnabled(profile),
+    projectRoot: root || '', projectName: root ? path.basename(root) : '无项目' };
   const store = loadSessionStore(); store.sessions.push(session); saveSessionStore(store);
   onSession(session.id);
   const prompt: ChatMessage = { role: 'user', content: message, timestamp: now };
@@ -3178,7 +3240,7 @@ function createServer(auth: LocalApiAuth): http.Server {
           const now = Date.now(); const projectRoot = getProjectRoot();
           const session: Session = { id: 'sess_' + crypto.randomUUID(), botId: bot!.id,
             title: bot!.name, titleSource: 'manual', created: now, updated: now, messageCount: 0,
-            modelBinding: modelBindingForProfile(profile), projectRoot: projectRoot || '',
+            modelBinding: modelBindingForProfile(profile), fastModeEnabled: defaultFastModeEnabled(profile), projectRoot: projectRoot || '',
             projectName: projectRoot ? path.basename(projectRoot) : '无项目', pinned: false };
           await saveMessages(session.id, []);
           store.sessions.push(session); store.activeSessionId = session.id; saveSessionStore(store);
@@ -3226,6 +3288,7 @@ function createServer(auth: LocalApiAuth): http.Server {
       if (req.method === 'POST') {
         let requestedRoot: string | undefined;
         let requestedProfileId: string | undefined;
+        let requestedFastModeEnabled: boolean | undefined;
         let naturalMode = false;
         try {
           const body = JSON.parse(await readBody(req) || '{}');
@@ -3234,6 +3297,10 @@ function createServer(auth: LocalApiAuth): http.Server {
           if (body.profileId !== undefined) {
             if (typeof body.profileId !== 'string' || !body.profileId.trim()) throw new Error('模型 ID 格式无效');
             requestedProfileId = body.profileId.trim();
+          }
+          if (body.fastModeEnabled !== undefined) {
+            if (typeof body.fastModeEnabled !== 'boolean') throw new Error('Fast 模式必须为布尔值');
+            requestedFastModeEnabled = body.fastModeEnabled;
           }
           naturalMode = body.natural === true;
         } catch (error) { jsonReply(res, 400, { error: (error as Error).message }); return; }
@@ -3252,6 +3319,9 @@ function createServer(auth: LocalApiAuth): http.Server {
           ? loadSettings().profiles.find((profile) => profile.id === requestedProfileId)
           : undefined;
         if (requestedProfileId && !initialProfile) { jsonReply(res, 404, { error: '模型不存在。' }); return; }
+        if (requestedFastModeEnabled === true && !profileSupportsFastMode(initialProfile)) {
+          jsonReply(res, 400, { error: '当前模型端点未声明支持 Fast（service_tier: priority）。' }); return;
+        }
         const projectRoot = requestedRoot || getProjectRoot();
         const now = Date.now();
         const session: Session = {
@@ -3264,6 +3334,7 @@ function createServer(auth: LocalApiAuth): http.Server {
           messageCount: 0,
           modelBinding: initialProfile ? modelBindingForProfile(initialProfile) : undefined,
           modelSelectionRequired: !initialProfile,
+          fastModeEnabled: initialProfile ? (requestedFastModeEnabled ?? defaultFastModeEnabled(initialProfile)) : requestedFastModeEnabled,
           projectRoot: projectRoot || '',
           projectName: projectRoot ? path.basename(projectRoot) : '无项目',
           pinned: false,
@@ -3512,6 +3583,7 @@ function createServer(auth: LocalApiAuth): http.Server {
           agentCache.delete(sessionId);
           session.modelBinding = modelBindingForProfile(profile);
           session.modelSelectionRequired = false;
+          session.fastModeEnabled ??= defaultFastModeEnabled(profile);
           session.updated = Date.now();
           saveSessionStore(store);
           jsonReply(res, 200, { ok: true, session });
@@ -4570,7 +4642,10 @@ ${recentMemories}
           if (!res.headersSent) { res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }); }
           sendSSE(res, 'cancelled', {}); res.end();
         }
-        else if (!res.headersSent) jsonReply(res, 500, { error: (err as Error).message });
+        else if (!res.headersSent) {
+          const status = err instanceof HttpError ? err.status : 500;
+          jsonReply(res, status, { error: (err as Error).message });
+        }
         else if (!res.writableEnded && !res.destroyed) {
           sendSSE(res, 'error', { message: (err as Error).message });
           res.end();
@@ -4653,6 +4728,10 @@ ${recentMemories}
           activeProfileId: s.activeProfileId,
           thinkingLevel: normalizeThinkingLevel(s.thinkingLevel),
           contextCompactionLimit: normalizeContextCompactionLimit(s.contextCompactionLimit) ?? null,
+          fastModeDefault: s.fastModeDefault,
+          imageCompressionEnabled: s.imageCompressionEnabled,
+          imageHistoryUserTurns: s.imageHistoryUserTurns,
+          subAgentProfileId: s.subAgentProfileId,
         });
         return;
       }
@@ -4713,7 +4792,7 @@ ${recentMemories}
           // idle agents now; active agents pick up the saved contract next turn.
           const sessions = loadSessionStore().sessions;
           for (const session of sessions) {
-            if (session.modelBinding?.profileId === profile.id) {
+            if (session.modelBinding?.profileId === profile.id || s.subAgentProfileId === profile.id) {
               invalidateAgentForNextTurn(session.id);
             }
           }
@@ -4725,17 +4804,40 @@ ${recentMemories}
       if (req.method === 'PUT') {
         const body = await readBody(req);
         try {
-          const { activeProfileId } = JSON.parse(body);
+          const parsed = JSON.parse(body);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('无效的设置请求');
           const s = loadSettings();
-          if (s.profiles.find(p => p.id === activeProfileId)) {
-            s.activeProfileId = activeProfileId;
-            saveSettings(s);
-            invalidateAllAgentsForNextTurn();
-            jsonReply(res, 200, { ok: true });
-          } else {
-            jsonReply(res, 404, { error: '配置未找到' });
+          if (parsed.activeProfileId !== undefined) {
+            if (typeof parsed.activeProfileId !== 'string') throw new Error('模型 ID 格式无效');
+            if (!s.profiles.some(p => p.id === parsed.activeProfileId)) {
+              jsonReply(res, 404, { error: '配置未找到' }); return;
+            }
+            s.activeProfileId = parsed.activeProfileId;
           }
-        } catch { jsonReply(res, 400, { error: '无效的 JSON' }); }
+          for (const field of ['fastModeDefault', 'imageCompressionEnabled'] as const) {
+            if (parsed[field] !== undefined) {
+              if (typeof parsed[field] !== 'boolean') throw new Error(`${field} 必须为布尔值`);
+              s[field] = parsed[field];
+            }
+          }
+          if (parsed.imageHistoryUserTurns !== undefined) {
+            if (!Number.isSafeInteger(parsed.imageHistoryUserTurns) || parsed.imageHistoryUserTurns < 0) {
+              throw new Error('imageHistoryUserTurns 必须为非负安全整数；0 保留全部图片');
+            }
+            s.imageHistoryUserTurns = parsed.imageHistoryUserTurns;
+          }
+          if (parsed.subAgentProfileId !== undefined) {
+            if (typeof parsed.subAgentProfileId !== 'string') throw new Error('子代理模型 ID 格式无效');
+            const id = parsed.subAgentProfileId.trim();
+            if (id && !s.profiles.some(p => p.id === id)) throw new Error('请选择已配置的子代理模型');
+            s.subAgentProfileId = id;
+          }
+          saveSettings(s);
+          invalidateAllAgentsForNextTurn();
+          jsonReply(res, 200, { ok: true, activeProfileId: s.activeProfileId,
+            fastModeDefault: s.fastModeDefault, imageCompressionEnabled: s.imageCompressionEnabled,
+            imageHistoryUserTurns: s.imageHistoryUserTurns, subAgentProfileId: s.subAgentProfileId });
+        } catch (error) { jsonReply(res, 400, { error: (error as Error).message || '无效的 JSON' }); }
         return;
       }
     }
@@ -4747,7 +4849,9 @@ ${recentMemories}
       s.profiles = s.profiles.filter(p => p.id !== id);
       if (s.activeProfileId === id) s.activeProfileId = s.profiles[0]?.id || '';
       if (s.visionProfileId === id) s.visionProfileId = undefined;
+      if (s.subAgentProfileId === id) s.subAgentProfileId = '';
       saveSettings(s);
+      invalidateAllAgentsForNextTurn();
       jsonReply(res, 200, { ok: true });
       return;
     }

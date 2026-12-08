@@ -29,6 +29,7 @@ const ContextManager_1 = require("../context/ContextManager");
 const RetryManager_1 = require("../runtime/RetryManager");
 const ProviderError_1 = require("../providers/ProviderError");
 const AbortWait_1 = require("../runtime/AbortWait");
+const ImageHistory_1 = require("./ImageHistory");
 /** Keep live tool evidence useful without letting build logs dominate context. */
 const MAX_TOOL_RESULT_CHARS = 2400;
 const TOOL_RESULT_COMPACT_AT = 1800;
@@ -718,7 +719,11 @@ class AgentLoop {
             // previous completion (and any tool results) so the protocol stays
             // toolUse → toolResult → user, never a splice inside a step.
             this.drainPendingSteers();
-            const messages = [...this.agentHistory];
+            // Retries, resumed/steered completions, and the final tool follow-up all
+            // pass this boundary. Snapshot the array even when no images are omitted,
+            // so later history appends cannot change an already dispatched request.
+            // Parts are copied only where projection removes historical pixels.
+            const messages = (0, ImageHistory_1.projectImageHistory)(this.agentHistory.slice(), this.config.imageHistoryUserTurns ?? 1);
             // A steer aborts only this completion, never the turn: the text already
             // said is kept, the partial answer is not executed, and the next loop
             // iteration commits the new user message.

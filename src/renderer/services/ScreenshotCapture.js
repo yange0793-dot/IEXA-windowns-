@@ -176,6 +176,7 @@
     let tool = 'select';
     let color = COLORS[0];
     let dragging = null;
+    let committing = false;
 
     const state = {
       get tool() { return tool; },
@@ -319,7 +320,8 @@
     canvas.addEventListener('pointercancel', finishDrag);
 
     function commitCapture() {
-      if (!selection) return;
+      if (!selection || committing) return;
+      committing = true;
       const scale = fit.scale;
       const out = document.createElement('canvas');
       out.width = Math.max(1, Math.round(selection.w / scale));
@@ -342,6 +344,7 @@
         const name = `截图 ${String(stamp.getHours()).padStart(2, '0')}${String(stamp.getMinutes()).padStart(2, '0')}${String(stamp.getSeconds()).padStart(2, '0')}.png`;
         const file = new File([blob], name, { type: 'image/png' });
         close();
+        // The shared attachment path applies image optimization once.
         if (typeof window.addFiles === 'function') window.addFiles([file]);
         else if (typeof addFiles === 'function') addFiles([file]);
       }, 'image/png');

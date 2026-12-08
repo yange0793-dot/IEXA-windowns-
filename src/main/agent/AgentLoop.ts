@@ -46,6 +46,7 @@ import { ContextManager } from '../context/ContextManager';
 import { RetryManager } from '../runtime/RetryManager';
 import { ProviderError } from '../providers/ProviderError';
 import { awaitOrAbort } from '../runtime/AbortWait';
+import { projectImageHistory } from './ImageHistory';
 
 /** Keep live tool evidence useful without letting build logs dominate context. */
 const MAX_TOOL_RESULT_CHARS = 2400;
@@ -168,6 +169,8 @@ export interface AgentLoopConfig {
   contextWindow?: number;
   /** Where compaction starts, as a share of the window (0.5–1.0; default 0.8). */
   compactionThresholdRatio?: number;
+  /** Number of latest actual user turns whose images may leave the process. 0 retains all. */
+  imageHistoryUserTurns?: number;
   /** Called when model file_reads a skill SKILL.md */
   onSkillRead?: (resolvedPath: string) => void;
   /** Called after model writes/edits a path under skills/ */
@@ -208,6 +211,8 @@ export class AgentLoop {
    */
   private pendingContextUsage = 0;
   private readonly retryManager = new RetryManager();
+  /** Context summaries also use the provider and must share the outbound image boundary. */
+  private readonly contextProvider: LLMProvider;
   /** Restored checkpoints must become model-visible once, not once per turn. */
   private restoredSummaryInjected = false;
   private compactionController: AbortController | null = null;
@@ -229,6 +234,20 @@ export class AgentLoop {
   constructor(config: AgentLoopConfig) {
     this.config = config;
     this.compactionThresholdRatio = config.compactionThresholdRatio;
+    const provider = config.provider;
+    this.contextProvider = {
+      name: provider.name,
+      model: provider.model,
+      defaultMaxTokens: provider.defaultMaxTokens,
+      streamMessage: (messages, systemPrompt, tools, maxTokens, signal) =>
+        provider.streamMessage(
+          projectImageHistory(messages.slice(), config.imageHistoryUserTurns ?? 1),
+          systemPrompt,
+          tools,
+          maxTokens,
+          signal,
+        ),
+    };
   }
 
   async initialize(): Promise<void> {
@@ -749,6 +768,8 @@ export class AgentLoop {
     // meter mid-turn.
     const compactor = resuming && this.compactor ? this.compactor : new ContextManager(
       this.config.provider,
+      // Compaction summaries are text-only today, but keep this provider call
+      // behind the same projection boundary as every completion/retry.
       contextWindow,
       tools,
       systemPrompt,
@@ -816,7 +837,14 @@ export class AgentLoop {
       // previous completion (and any tool results) so the protocol stays
       // toolUse → toolResult → user, never a splice inside a step.
       this.drainPendingSteers();
-      const messages = [...this.agentHistory];
+      // Retries, resumed/steered completions, and the final tool follow-up all
+      // pass this boundary. Snapshot the array even when no images are omitted,
+      // so later history appends cannot change an already dispatched request.
+      // Parts are copied only where projection removes historical pixels.
+      const messages = projectImageHistory(
+        this.agentHistory.slice(),
+        this.config.imageHistoryUserTurns ?? 1,
+      );
 
       // A steer aborts only this completion, never the turn: the text already
       // said is kept, the partial answer is not executed, and the next loop

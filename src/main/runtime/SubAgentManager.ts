@@ -13,6 +13,7 @@ export interface SubAgentRecord {
   id: string; parentId: string; rootSessionId: string; nickname: string; depth: number; status: Status;
   revision: number; createdAt: number; updatedAt: number; prompt: string; context: string;
   model: string; workspaceDir: string; isolation: 'shared'; messages: ChildMessage[];
+  provider?: string; profileId?: string; profileName?: string;
   output: string; error?: string; pendingInputs: string[]; inputTokens: number; outputTokens: number;
 }
 export type SubAgentSummary = Omit<SubAgentRecord, 'messages' | 'context' | 'pendingInputs'> & { pendingCount: number };
@@ -25,9 +26,10 @@ export interface ChildRuntime {
 interface Entry { record: SubAgentRecord; runtime?: ChildRuntime; work?: Promise<void>; closing: boolean; stopping: boolean; }
 export interface SubAgentOptions {
   rootSessionId: string; directory: string; model: string; workspaceDir: string;
+  provider?: string; profileId?: string; profileName?: string;
   factory: (record: SubAgentRecord, manager: SubAgentManager) => ChildRuntime;
   rootContext: () => string; onChange?: (agent: SubAgentSummary) => void;
-  onUsage?: (usage: { inputTokens: number; outputTokens: number }) => void;
+  onUsage?: (usage: { inputTokens: number; outputTokens: number }, record: SubAgentRecord) => void;
   maxAgents?: number; maxDepth?: number;
 }
 const busy = new Set<Status>(['queued', 'running', 'awaiting_approval', 'cancelling']);
@@ -68,6 +70,9 @@ export class SubAgentManager {
         record.rootSessionId !== root || typeof record.parentId !== 'string' || !Number.isSafeInteger(record.depth) || record.depth < 1 || record.depth > 32 ||
         !Number.isSafeInteger(record.revision) || record.revision < 0 || typeof record.nickname !== 'string' ||
         typeof record.model !== 'string' || typeof record.workspaceDir !== 'string' || !path.isAbsolute(record.workspaceDir) ||
+        (record.provider !== undefined && typeof record.provider !== 'string') ||
+        (record.profileId !== undefined && typeof record.profileId !== 'string') ||
+        (record.profileName !== undefined && typeof record.profileName !== 'string') ||
         typeof record.output !== 'string' || typeof record.context !== 'string' || !Array.isArray(record.messages) ||
         !Array.isArray(record.pendingInputs) || record.pendingInputs.some(input => typeof input !== 'string') ||
         !['idle','queued','running','awaiting_approval','cancelling','completed','failed','cancelled','interrupted','closed'].includes(record.status)) return invalid();
@@ -143,6 +148,7 @@ export class SubAgentManager {
     const record: SubAgentRecord = { id: randomUUID(), parentId: owner, rootSessionId: this.options.rootSessionId,
       nickname: String(nickname || `Agent ${this.entries.size + 1}`).slice(0, 60), depth, status: 'queued', revision: 0,
       createdAt: Date.now(), updatedAt: Date.now(), prompt: message, context, model: this.options.model,
+      provider: this.options.provider, profileId: this.options.profileId, profileName: this.options.profileName,
       workspaceDir: this.options.workspaceDir, isolation: 'shared', messages: [], output: '', pendingInputs: [message], inputTokens: 0, outputTokens: 0 };
     const entry: Entry = { record, closing: false, stopping: false }; this.entries.set(record.id, entry);
     this.changed(entry); this.requireWritable(); this.start(entry); return SubAgentManager.summary(record);
@@ -182,7 +188,7 @@ export class SubAgentManager {
             onToolCallComplete: (id, name, args) => { recorder.recordTool(id, name); const call = assistant.toolCalls!.find(call => call.id === id); if (call) call.args = args; else assistant.toolCalls!.push({ id, name, args }); assistant.transcript = recorder.snapshot(); this.changed(entry); },
             onToolResult: (id, result) => { const call = assistant.toolCalls!.find(call => call.id === id); if (call) call.result = { output: result.output, success: result.success, executionStatus: result.executionStatus }; this.changed(entry); },
             onToolState: event => { const call = assistant.toolCalls!.find(call => call.id === event.id); if (call) call.executionStatus = event.status; if (entry.record.status !== 'cancelling') { entry.record.status = event.status === 'awaiting_approval' ? 'awaiting_approval' : 'running'; this.changed(entry); } },
-            onUsage: usage => { entry.record.inputTokens += usage.inputTokens; entry.record.outputTokens += usage.outputTokens; this.options.onUsage?.(usage); },
+            onUsage: usage => { entry.record.inputTokens += usage.inputTokens; entry.record.outputTokens += usage.outputTokens; this.options.onUsage?.(usage, entry.record); },
             onContext: () => {}, onError: error => { outcome = 'failed'; entry.record.error = error; },
             onCancelled: () => { outcome = 'cancelled'; }, onDone: () => {},
           };
@@ -255,7 +261,7 @@ export class SubAgentManager {
     const id = { type: 'string' as const, description: 'ID of a direct child created by this agent.' };
     const message = { type: 'string' as const, description: 'Concrete bounded task or follow-up input.' };
     return [
-      definition('spawn_agent', 'Start an independent child agent asynchronously. Same model, inherited permissions, shared workspace (not worktree). Up to 6 open children across the tree and depth 3. Use for explicitly delegated independent tasks with disjoint file ownership; returns ID, not a finished result.', { message, fork_context: { type: 'boolean', description: 'Copy bounded parent context as reference.' }, nickname: { type: 'string', description: 'Short display name.' } }, ['message'], args => this.spawn(owner, args.message, args.fork_context === true, args.nickname)),
+      definition('spawn_agent', 'Start an independent child agent asynchronously using the user-selected child model configuration, inherited permissions, and shared workspace (not worktree). Up to 6 open children across the tree and depth 3. Use for explicitly delegated independent tasks with disjoint file ownership; returns ID, not a finished result.', { message, fork_context: { type: 'boolean', description: 'Copy bounded parent context as reference.' }, nickname: { type: 'string', description: 'Short display name.' } }, ['message'], args => this.spawn(owner, args.message, args.fork_context === true, args.nickname)),
       definition('send_input', 'Send input to an existing direct child. Queued by default; interrupt cancels current execution and waits for cleanup before processing new input.', { id, message, interrupt: { type: 'boolean', description: 'Interrupt the current task before processing this input.' } }, ['id', 'message'], args => this.send(owner, args.id, args.message, args.interrupt === true)),
       definition('wait_agent', 'Wait until at least one listed child settles or timeout. A timeout does not cancel children. Check returned status and output before reporting success.', { ids: { type: 'array', description: 'Direct child IDs.', items: id }, timeout_ms: { type: 'integer', minimum: 0, maximum: 300000, description: '0–300000 milliseconds, default 30000.' } }, ['ids'], (args, signal) => this.wait(owner, args.ids, args.timeout_ms ?? 30000, signal)),
       definition('close_agent', 'Cancel and close a child and all its descendants, awaiting real cleanup. Releases open-agent slots and retains history.', { id }, ['id'], args => this.close(owner, args.id)),

@@ -37,6 +37,9 @@ export interface SubAgentRecord {
     workspaceDir: string;
     isolation: 'shared';
     messages: ChildMessage[];
+    provider?: string;
+    profileId?: string;
+    profileName?: string;
     output: string;
     error?: string;
     pendingInputs: string[];
@@ -65,13 +68,16 @@ export interface SubAgentOptions {
     directory: string;
     model: string;
     workspaceDir: string;
+    provider?: string;
+    profileId?: string;
+    profileName?: string;
     factory: (record: SubAgentRecord, manager: SubAgentManager) => ChildRuntime;
     rootContext: () => string;
     onChange?: (agent: SubAgentSummary) => void;
     onUsage?: (usage: {
         inputTokens: number;
         outputTokens: number;
-    }) => void;
+    }, record: SubAgentRecord) => void;
     maxAgents?: number;
     maxDepth?: number;
 }

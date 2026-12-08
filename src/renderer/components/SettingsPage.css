@@ -20,6 +20,14 @@
 .setting-row-control { min-width: 0; }
 .setting-row-control > select,
 .setting-row-control > input { width: 100%; }
+.settings-page .setting-row-control > input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 3px 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.settings-page [data-profile-setting]:disabled { opacity: .65; cursor: wait; }
 /* These fields sit outside `.setting-group`, so they need the same surface as
    every other input. Without this they fell back to the native white control. */
 .setting-row-control :is(input[type="text"], input[type="password"], input[type="number"], select) {

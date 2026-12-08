@@ -754,18 +754,54 @@
               </div>
               <p class="setting-row-hint" data-i18n="ui.85">运行中按 Enter 按此方式发送。Ctrl/⌘+Shift+Enter 可将单次发送临时改为排队；按住时再按 Enter 即可。</p>
             </div>
+            <div class="setting-row">
+              <div class="setting-row-text">
+                <label for="imageCompressionEnabled">压缩图片</label>
+              </div>
+              <div class="setting-row-control">
+                <input type="checkbox" id="imageCompressionEnabled" data-profile-setting="imageCompressionEnabled" aria-describedby="imageCompressionHint" checked disabled>
+              </div>
+              <p class="setting-row-hint" id="imageCompressionHint">保持原始分辨率，仅使用更小的编码结果。</p>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row-text">
+                <label for="imageHistoryUserTurns">图片历史轮数</label>
+              </div>
+              <div class="setting-row-control">
+                <input type="number" id="imageHistoryUserTurns" data-profile-setting="imageHistoryUserTurns" min="0" step="1" value="1" required aria-describedby="imageHistoryHint" disabled>
+              </div>
+              <p class="setting-row-hint" id="imageHistoryHint">发送图片时保留最近的用户轮次；0 表示保留全部图片历史。</p>
+            </div>
           </div>
         </section>
 
         <section class="settings-card">
           <div class="settings-card-head">
             <div class="settings-card-heading">
-              <h2 data-i18n="ui.86">AI 模型</h2>
+              <h2>模型接入</h2>
               <span class="settings-card-note" id="profileCountNote" data-i18n="ui.87">用于对话、工具调用与视觉识别</span>
             </div>
             <button type="button" class="btn-primary btn-sm button-with-icon" data-ui-action="showProfileEditor"><svg class="ui-icon" aria-hidden="true"><use href="#ui-plus"/></svg><span data-i18n="ui.88">添加模型</span></button>
           </div>
           <div class="setting-rows">
+            <div class="setting-row">
+              <div class="setting-row-text">
+                <label for="subAgentProfileId">默认子代理模型</label>
+              </div>
+              <div class="setting-row-control">
+                <select id="subAgentProfileId" data-profile-setting="subAgentProfileId" aria-describedby="subAgentProfileHint" disabled><option value="">跟随主模型</option></select>
+              </div>
+              <p class="setting-row-hint" id="subAgentProfileHint">未选择时跟随当前会话的主模型。</p>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row-text">
+                <label for="fastModeDefault">默认开启 Fast</label>
+              </div>
+              <div class="setting-row-control">
+                <input type="checkbox" id="fastModeDefault" data-profile-setting="fastModeDefault" aria-describedby="fastModeDefaultHint" checked disabled>
+              </div>
+              <p class="setting-row-hint" id="fastModeDefaultHint">新会话在已确认支持 Fast 的模型上默认开启。</p>
+            </div>
             <div class="setting-row">
               <div class="setting-row-text">
                 <label for="visionProfileSelect" data-i18n="ui.89">视觉输入模型</label>
@@ -1673,6 +1709,7 @@ version: 1.0.0
 <script src="services/UiHelpers.js"></script>
 <script src="services/ProviderLogos.js"></script>
 <script src="services/ModelProfiles.js"></script>
+<script src="services/ImageCompression.js"></script>
 <script src="services/BalanceView.js"></script>
 <script src="services/ComposerHint.js"></script>
 <script src="services/FileActions.js"></script>

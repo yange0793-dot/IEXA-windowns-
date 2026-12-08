@@ -1459,72 +1459,50 @@ async function addFiles(fileList) {
   renderAttachPreview();
 }
 
-function readFileAsAttachment(file) {
-  return new Promise((resolve, reject) => {
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    const isImage = (file.type || '').startsWith('image/') ||
-      ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
-    const isText = (file.type || '').startsWith('text/') ||
-      file.type === 'application/json' ||
-      TEXT_EXTS.has(ext);
+async function readFileAsAttachment(file) {
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const isImage = (file.type || '').startsWith('image/') ||
+    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
+  const isText = (file.type || '').startsWith('text/') ||
+    file.type === 'application/json' ||
+    TEXT_EXTS.has(ext);
+  const optimizeImage = isImage && typeof window.IexaImageCompression?.optimize === 'function';
+  let attachment = {
+    id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
+    name: file.name,
+    mime: file.type || (isImage ? guessImageMime(ext) : isText ? 'text/plain' : 'application/octet-stream'),
+    size: file.size,
+    kind: isImage ? 'image' : isText ? 'text' : 'file',
+  };
+  if (isImage) attachment.type = attachment.mime;
 
-    // Large files are uploaded in chunks at send time. Keep only the browser
-    // File handle here instead of reading tens of MB into a data URL/string.
-    if (file.size > MAX_ATTACH_BYTES) {
-      resolve({
-        id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-        name: file.name,
-        mime: file.type || (isImage ? guessImageMime(ext) : isText ? 'text/plain' : 'application/octet-stream'),
-        size: file.size,
-        kind: isImage ? 'image' : isText ? 'text' : 'file',
-        file,
-        large: true,
-      });
-      return;
-    }
+  // Only images eligible for optimization need decoding before chunk upload.
+  if (file.size > MAX_ATTACH_BYTES && !optimizeImage) {
+    return { ...attachment, file, large: true };
+  }
 
+  const contents = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('读取失败'));
-
-    if (isImage) {
-      reader.onload = () => {
-        resolve({
-          id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-          name: file.name,
-          mime: file.type || guessImageMime(ext),
-          size: file.size,
-          kind: 'image',
-          dataUrl: reader.result,
-        });
-      };
-      reader.readAsDataURL(file);
-    } else if (isText) {
-      reader.onload = () => {
-        resolve({
-          id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-          name: file.name,
-          mime: file.type || 'text/plain',
-          size: file.size,
-          kind: 'text',
-          text: reader.result,
-        });
-      };
-      reader.readAsText(file);
-    } else {
-      // Binary: still send as base64 so backend can save to workspace
-      reader.onload = () => {
-        resolve({
-          id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-          name: file.name,
-          mime: file.type || 'application/octet-stream',
-          size: file.size,
-          kind: 'file',
-          dataUrl: reader.result,
-        });
-      };
-      reader.readAsDataURL(file);
-    }
+    reader.onload = () => resolve(reader.result);
+    if (isText && !isImage) reader.readAsText(file);
+    else reader.readAsDataURL(file);
   });
+  if (isText && !isImage) return { ...attachment, text: contents };
+  attachment.dataUrl = contents;
+
+  // Upload, paste, drop and screenshot all reach this one ingestion point.
+  if (optimizeImage) attachment = await window.IexaImageCompression.optimize(attachment);
+  if (attachment.size > MAX_ATTACH_BYTES) {
+    let uploadFile = file;
+    if (attachment.dataUrl !== contents) {
+      const bytes = Uint8Array.from(atob(attachment.dataUrl.split(',')[1]), (byte) => byte.charCodeAt(0));
+      uploadFile = new File([bytes], attachment.name, { type: attachment.mime, lastModified: file.lastModified });
+    }
+    const { dataUrl, ...largeAttachment } = attachment;
+    return { ...largeAttachment, file: uploadFile, large: true };
+  }
+  return attachment;
 }
 
 function guessImageMime(ext) {

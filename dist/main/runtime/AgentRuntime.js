@@ -37,14 +37,24 @@ class AgentRuntime {
         this.tools = new ToolRuntime_1.ToolRuntime({ workspaceDir: config.workspaceDir, memoryDir: config.memoryDir, memoryEnabled: config.memoryEnabled, auditDir: config.auditDir, permissionResolver: config.permissionResolver, permissionMode: config.permissionMode, budget: this.budget, desktopCaptureFrames: config.desktopCaptureFrames, questionResolver: config.questionResolver, hooks: config.hooks, shellSessions: config.shellSessions, jobBridge: config.jobBridge, goalStore: config.goalStore, bots: config.bots, scheduledTasks: config.scheduledTasks });
         this.tools.registerDefaults(config.onSkillRead, config.onSkillWrite);
         this.loop = new AgentLoop_1.AgentLoop({ ...config, sessionId: config.sessionId, toolRuntime: this.tools, getAbortSignal: () => this.cancellation.signal(config.sessionId) });
+        const childProvider = config.subAgentProvider || config.provider;
+        const childProfileId = config.subAgentProfileId || config.profileId;
+        const childProfileName = config.subAgentProfileName || config.profileName;
         this.subAgents = config.subAgentTree || (config.subAgentDir ? new SubAgentManager_1.SubAgentManager({
-            rootSessionId: config.sessionId, directory: config.subAgentDir, model: config.provider.model,
+            rootSessionId: config.sessionId, directory: config.subAgentDir, model: childProvider.model,
+            provider: childProvider.name, profileId: childProfileId, profileName: childProfileName,
             workspaceDir: config.workspaceDir, rootContext: () => this.contextSnapshot(), onChange: config.onSubAgentChange,
             onUsage: config.onSubAgentUsage,
             factory: (record, manager) => {
-                if (record.model !== config.provider.model)
-                    throw new Error('子代理原模型与当前模型不同；请切回原模型后继续，避免静默替换。');
+                if (record.model !== childProvider.model || (record.provider && record.provider !== childProvider.name)
+                    || (record.profileId && record.profileId !== childProfileId)) {
+                    throw new Error('子代理原接入配置与当前选择不同；请在模型接入中选回原子代理配置后继续。');
+                }
                 return new AgentRuntime({ ...config, sessionId: record.id, subAgentTree: manager, workspaceDir: record.workspaceDir,
+                    provider: childProvider, profileId: childProfileId, profileName: childProfileName,
+                    maxTokens: config.subAgentProvider ? config.subAgentMaxTokens ?? childProvider.defaultMaxTokens : config.maxTokens,
+                    contextWindow: config.subAgentProvider ? config.subAgentContextWindow : config.contextWindow,
+                    desktopCaptureFrames: config.subAgentProvider ? config.subAgentDesktopCaptureFrames : config.desktopCaptureFrames,
                     subAgentDir: undefined, permissionMode: this.permissionMode,
                     permissionResolver: config.permissionResolver ? request => config.permissionResolver({ ...request,
                         sessionId: config.sessionId, toolCallId: `${record.id}:${request.toolCallId || ''}` }) : undefined,

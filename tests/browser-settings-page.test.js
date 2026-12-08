@@ -120,7 +120,7 @@ test('real browser: settings rows, provider list and the sectioned editor hold t
   })()`);
   assert.equal(page.title, '配置');
   assert.equal(page.cards, 2);
-  assert.equal(page.rows, 3);
+  assert.equal(page.rows, 7);
   assert.equal(page.twoColumns, true, 'label and control share one aligned row');
   assert.equal(page.hintUnderControl, true, 'hints sit with the control, not in the label column');
   assert.deepEqual(page.avatars, ['deepseek', 'deepseek'], 'each tile wears the model vendor, not the gateway label');
