@@ -201,6 +201,21 @@ test('projection shares all unaffected objects when no historical image needs re
   assert.deepEqual(projectImageHistory([]), []);
 });
 
+test('the context-summary provider boundary also projects images without mutating caller history', async () => {
+  const { provider, requests } = makeProvider();
+  const loop = makeLoop(provider);
+  const history = [...priorTurn('old'), ...priorTurn('current')];
+  const original = snapshot(history);
+
+  for await (const _event of loop.contextProvider.streamMessage(
+    history, 'context summary', [], 512, new AbortController().signal,
+  )) { /* consume the provider stream */ }
+
+  assert.equal(requests.length, 1);
+  assert.deepEqual(payloads(requests[0].messages), payloads(history.slice(4)));
+  assert.deepEqual(history, original, 'the summary provider receives a projection, not edited stored history');
+});
+
 for (const keep of [undefined, 0, 2]) {
   test(`initial request, tool continuations, final summary and next user turn project images (window ${keep ?? 'default'})`, async () => {
     const { provider, requests } = makeProvider([callTool('frame-1'), callTool('frame-2')]);

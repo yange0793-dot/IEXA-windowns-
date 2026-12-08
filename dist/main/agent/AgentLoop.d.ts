@@ -99,6 +99,8 @@ export declare class AgentLoop {
      */
     private pendingContextUsage;
     private readonly retryManager;
+    /** Context summaries also use the provider and must share the outbound image boundary. */
+    private readonly contextProvider;
     /** Restored checkpoints must become model-visible once, not once per turn. */
     private restoredSummaryInjected;
     private compactionController;

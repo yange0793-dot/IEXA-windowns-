@@ -767,9 +767,9 @@ export class AgentLoop {
     // and the measured request size, and rebuilding it would reset the context
     // meter mid-turn.
     const compactor = resuming && this.compactor ? this.compactor : new ContextManager(
-      this.config.provider,
-      // Compaction summaries are text-only today, but keep this provider call
-      // behind the same projection boundary as every completion/retry.
+      // Compaction summaries are text-only today, but still share the outbound
+      // projection boundary with every completion and retry.
+      this.contextProvider,
       contextWindow,
       tools,
       systemPrompt,

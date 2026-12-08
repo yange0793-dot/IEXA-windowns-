@@ -201,7 +201,7 @@ class SubAgentManager {
         const record = { id: (0, crypto_1.randomUUID)(), parentId: owner, rootSessionId: this.options.rootSessionId,
             nickname: String(nickname || `Agent ${this.entries.size + 1}`).slice(0, 60), depth, status: 'queued', revision: 0,
             createdAt: Date.now(), updatedAt: Date.now(), prompt: message, context, model: this.options.model,
-            provider: this.options.provider, profileId: this.options.profileId, profileName: this.options.profileName,
+            provider: this.options.provider, profileId: this.options.profileId ?? '', profileName: this.options.profileName,
             workspaceDir: this.options.workspaceDir, isolation: 'shared', messages: [], output: '', pendingInputs: [message], inputTokens: 0, outputTokens: 0 };
         const entry = { record, closing: false, stopping: false };
         this.entries.set(record.id, entry);

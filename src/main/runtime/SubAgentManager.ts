@@ -148,7 +148,7 @@ export class SubAgentManager {
     const record: SubAgentRecord = { id: randomUUID(), parentId: owner, rootSessionId: this.options.rootSessionId,
       nickname: String(nickname || `Agent ${this.entries.size + 1}`).slice(0, 60), depth, status: 'queued', revision: 0,
       createdAt: Date.now(), updatedAt: Date.now(), prompt: message, context, model: this.options.model,
-      provider: this.options.provider, profileId: this.options.profileId, profileName: this.options.profileName,
+      provider: this.options.provider, profileId: this.options.profileId ?? '', profileName: this.options.profileName,
       workspaceDir: this.options.workspaceDir, isolation: 'shared', messages: [], output: '', pendingInputs: [message], inputTokens: 0, outputTokens: 0 };
     const entry: Entry = { record, closing: false, stopping: false }; this.entries.set(record.id, entry);
     this.changed(entry); this.requireWritable(); this.start(entry); return SubAgentManager.summary(record);

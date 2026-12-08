@@ -46,8 +46,9 @@ class AgentRuntime {
             workspaceDir: config.workspaceDir, rootContext: () => this.contextSnapshot(), onChange: config.onSubAgentChange,
             onUsage: config.onSubAgentUsage,
             factory: (record, manager) => {
-                if (record.model !== childProvider.model || (record.provider && record.provider !== childProvider.name)
-                    || (record.profileId && record.profileId !== childProfileId)) {
+                if (record.model !== childProvider.model
+                    || (record.provider !== undefined && record.provider !== childProvider.name)
+                    || (record.profileId !== undefined && record.profileId !== (childProfileId ?? ''))) {
                     throw new Error('子代理原接入配置与当前选择不同；请在模型接入中选回原子代理配置后继续。');
                 }
                 return new AgentRuntime({ ...config, sessionId: record.id, subAgentTree: manager, workspaceDir: record.workspaceDir,

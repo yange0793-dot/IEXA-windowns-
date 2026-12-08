@@ -133,6 +133,8 @@ class AgentLoop {
      */
     pendingContextUsage = 0;
     retryManager = new RetryManager_1.RetryManager();
+    /** Context summaries also use the provider and must share the outbound image boundary. */
+    contextProvider;
     /** Restored checkpoints must become model-visible once, not once per turn. */
     restoredSummaryInjected = false;
     compactionController = null;
@@ -153,6 +155,13 @@ class AgentLoop {
     constructor(config) {
         this.config = config;
         this.compactionThresholdRatio = config.compactionThresholdRatio;
+        const provider = config.provider;
+        this.contextProvider = {
+            name: provider.name,
+            model: provider.model,
+            defaultMaxTokens: provider.defaultMaxTokens,
+            streamMessage: (messages, systemPrompt, tools, maxTokens, signal) => provider.streamMessage((0, ImageHistory_1.projectImageHistory)(messages.slice(), config.imageHistoryUserTurns ?? 1), systemPrompt, tools, maxTokens, signal),
+        };
     }
     async initialize() {
         await this.config.toolRuntime.initialize();
@@ -636,7 +645,10 @@ class AgentLoop {
         // A resumed turn reuses the live compactor: it already holds the summary
         // and the measured request size, and rebuilding it would reset the context
         // meter mid-turn.
-        const compactor = resuming && this.compactor ? this.compactor : new ContextManager_1.ContextManager(this.config.provider, contextWindow, tools, systemPrompt, this.config.maxTokens || this.config.provider.defaultMaxTokens, { thresholdRatio: this.compactionThresholdRatio });
+        const compactor = resuming && this.compactor ? this.compactor : new ContextManager_1.ContextManager(
+        // Compaction summaries are text-only today, but still share the outbound
+        // projection boundary with every completion and retry.
+        this.contextProvider, contextWindow, tools, systemPrompt, this.config.maxTokens || this.config.provider.defaultMaxTokens, { thresholdRatio: this.compactionThresholdRatio });
         this.compactor = compactor;
         if (!resuming) {
             if (this.pendingCompactorSummary)
