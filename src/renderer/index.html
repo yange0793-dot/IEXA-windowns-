@@ -802,14 +802,14 @@
               </div>
               <p class="setting-row-hint" id="fastModeDefaultHint">新会话在已确认支持 Fast 的模型上默认开启。</p>
             </div>
-            <div class="setting-row">
+            <div class="setting-row" id="visionFallbackRow" hidden>
               <div class="setting-row-text">
-                <label for="visionProfileSelect" data-i18n="ui.89">视觉输入模型</label>
+                <label for="visionProfileSelect" data-i18n="ui.89">备用视觉模型</label>
               </div>
               <div class="setting-row-control">
-                <select id="visionProfileSelect"><option value="" data-i18n="ui.90">不使用视觉代理</option></select>
+                <select id="visionProfileSelect"><option value="" data-i18n="ui.90">未配置备用模型</option></select>
               </div>
-              <p class="setting-row-hint" data-i18n="ui.91">当前模型不支持图片时，iExA 会将图片交给此模型识别，再把 OCR 与描述作为文本结果返回。</p>
+              <p class="setting-row-hint" data-i18n="ui.91">仅为不支持图片的模型提供辅助识图；原生多模态模型直接接收图片。</p>
             </div>
           </div>
           <div class="profile-list" id="profileList">

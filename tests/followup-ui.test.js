@@ -46,7 +46,10 @@ function createUI(t, overrides = {}) {
       return { ok: true, json: async () => structuredClone(state) };
     }
     assert.equal(url, '/api/vision-profile');
-    return { ok: true, json: async () => ({ profiles: [], visionProfileId: '' }) };
+    return { ok: true, json: async () => ({
+      profiles: state.profiles.map(profile => ({ ...profile, eligible: profile.visionCapability === 'native' })),
+      visionProfileId: state.visionProfileId || '',
+    }) };
   };
   window.addError = message => errors.push(message);
   window.escapeHtml = value => String(value).replace(/[&<>"']/g, character => ({
@@ -116,6 +119,32 @@ test('GET preserves explicit false, zero and child selection without rendering k
   assert.equal(select.selectedOptions[0].text, '<img src=x onerror=alert(1)> / anthropic / claude-opus-4');
   assert.equal(select.querySelector('img'), null);
   assert.equal(ui.window.document.getElementById('view-settings').innerHTML.includes('FIXTURE-SECRET-NEVER-RENDER'), false);
+});
+
+test('native multimodal profiles show their saved capability without an unnecessary fallback selector', async t => {
+  const ui = createUI(t);
+  for (const profile of ui.state.profiles) profile.visionCapability = 'native';
+  const before = structuredClone(ui.state);
+  await ui.window.loadSettings();
+  assert.equal(ui.control('visionFallbackRow').hidden, true);
+  const labels = ui.window.document.querySelectorAll('.profile-vision-capability');
+  assert.equal(labels.length, 27);
+  assert.ok([...labels].every(label => label.textContent === '原生多模态'));
+  assert.deepEqual(ui.state, before);
+  assert.equal(ui.writes().length, 0);
+
+  ui.state.profiles[0].visionCapability = 'text';
+  await ui.window.loadSettings();
+  assert.equal(ui.control('visionFallbackRow').hidden, false);
+  assert.equal(ui.control('visionProfileSelect').selectedOptions[0].textContent, '未配置备用模型');
+  assert.equal(ui.window.document.querySelectorAll('.profile-vision-capability').length, 26);
+
+  ui.state.profiles[0].visionCapability = 'native';
+  ui.state.visionProfileId = 'profile-1';
+  await ui.window.loadSettings();
+  assert.equal(ui.control('visionFallbackRow').hidden, false);
+  assert.equal(ui.control('visionProfileSelect').value, 'profile-1');
+  assert.equal(ui.writes().length, 0);
 });
 
 test('changes persist via partial PUT and GET; selecting or inheriting a child leaves the main model alone', async t => {

@@ -841,6 +841,9 @@ async function loadVisionProfileSetting() {
     if (!response.ok) throw new Error(data.error || IexaI18n.t('model.visionLoadFailed'));
     select.innerHTML = IexaI18n.t('model.visionNone') + (data.profiles || []).map((profile) => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.name)} · ${escapeHtml(profile.model)}</option>`).join('');
     select.value = data.visionProfileId || '';
+    const row = document.getElementById('visionFallbackRow');
+    const allSupportVision = data.profiles?.length > 0 && data.profiles.every(profile => profile.eligible === true);
+    if (row) row.hidden = allSupportVision && !data.visionProfileId;
   } catch (error) { console.error('Failed to load vision profile:', error); }
 }
 
@@ -875,7 +878,7 @@ async function renderProfileList() {
           <span class="profile-card-name">${escapeHtml(p.name)}</span>
           ${p.id === data.activeProfileId ? IexaI18n.t('model.current') : ''}
         </div>
-        <div class="profile-card-detail"><span class="profile-model">${escapeHtml(p.model)}</span></div>
+        <div class="profile-card-detail"><span class="profile-model">${escapeHtml(p.model)}</span>${p.visionCapability === 'native' ? `<span class="profile-vision-capability">${IexaI18n.t('model.nativeVision')}</span>` : ''}</div>
         ${p.baseURL ? `<div class="profile-card-url">${escapeHtml(p.baseURL)}</div>` : ''}
       </div>
       <span class="profile-provider-chip">${escapeHtml(p.provider)}</span>

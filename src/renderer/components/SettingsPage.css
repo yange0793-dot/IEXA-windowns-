@@ -14,6 +14,7 @@
 .settings-card-note { color: var(--text-muted); font-size: 11.5px; }
 .setting-rows { padding: 0 20px; }
 .setting-row { display: grid; grid-template-columns: minmax(150px, 215px) minmax(0, 1fr); gap: 22px; padding: 14px 0; border-top: 1px solid var(--border); align-items: start; }
+.setting-row[hidden] { display: none; }
 .setting-row-text { min-width: 0; }
 .setting-row-text label { display: block; margin-bottom: 3px; font-size: 12.5px; font-weight: 550; }
 .setting-row-text .setting-hint { margin: 0; }
@@ -69,6 +70,7 @@
 .settings-page .profile-card-detail { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-muted); }
 .profile-card-detail .profile-provider { color: var(--text-secondary); font-weight: 550; }
 .profile-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-vision-capability { flex-shrink: 0; color: var(--text-secondary); font-size: 11.5px; }
 .profile-card-url { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-muted); }
 .profile-provider-chip { flex: 0 0 auto; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); font-size: 10.5px; white-space: nowrap; }
 .settings-page .profile-card-actions { gap: 2px; opacity: .55; transition: opacity .15s ease; }
